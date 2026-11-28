@@ -1,0 +1,12 @@
+.pio/
+.vscode/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+# Never commit your Yandex Music OAuth token
+*.token
+token.txt
+yandex-music-token
+.DS_Store
