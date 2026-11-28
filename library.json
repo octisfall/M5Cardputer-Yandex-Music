@@ -1,13 +1,13 @@
 {
   "$schema": "https://raw.githubusercontent.com/platformio/platformio-core/develop/platformio/assets/schema/library.json",
-  "name": "ESP32 Yandex Music",
+  "name": "M5Cardputer Yandex Music",
   "version": "1.0.0",
-  "description": "Yandex Music client for ESP32 (Arduino): liked tracks, search, My Wave, like/dislike reactions and direct MP3 streaming. Extracted from the Hermes M5Cardputer firmware.",
+  "description": "Yandex Music client for M5Cardputer / ESP32 (Arduino): liked tracks, search, My Wave, like/dislike reactions and direct MP3 streaming. Extracted from the Hermes M5Cardputer firmware.",
   "license": "MIT",
-  "homepage": "https://github.com/octisfall/esp32-yandex-music",
+  "homepage": "https://github.com/octisfall/M5Cardputer-Yandex-Music",
   "repository": {
     "type": "git",
-    "url": "https://github.com/octisfall/esp32-yandex-music.git"
+    "url": "https://github.com/octisfall/M5Cardputer-Yandex-Music.git"
   },
   "authors": [
     {

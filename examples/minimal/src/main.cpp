@@ -1,4 +1,4 @@
-// Minimal example for the esp32-yandex-music library.
+// Minimal example for the M5Cardputer-Yandex-Music library.
 //
 // 1. Put your Wi-Fi credentials in platformio.ini.
 // 2. `pio run -t upload && pio device monitor`.
@@ -126,7 +126,7 @@ void setup() {
     Serial.begin(115200);
     delay(2000);  // give the USB CDC port time to enumerate
 
-    Serial.printf("\nesp32-yandex-music minimal example, free heap %u\n", ESP.getFreeHeap());
+    Serial.printf("\nM5Cardputer-Yandex-Music minimal example, free heap %u\n", ESP.getFreeHeap());
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     Serial.print("Connecting to Wi-Fi");

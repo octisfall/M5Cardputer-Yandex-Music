@@ -1,6 +1,6 @@
-# ESP32 Yandex Music
+# M5Cardputer-Yandex-Music
 
-An unofficial Yandex Music client for ESP32 (Arduino / PlatformIO): liked tracks, search,
+An unofficial Yandex Music client for M5Cardputer (ESP32, Arduino / PlatformIO): liked tracks, search,
 My Wave, like/dislike reactions and direct MP3 streaming straight from the Yandex CDN,
 entirely on the microcontroller. No phone, no cloud relay, no Python required at runtime.
 
@@ -41,7 +41,7 @@ In your `platformio.ini`:
 
 ```ini
 lib_deps =
-    https://github.com/octisfall/esp32-yandex-music.git
+    https://github.com/octisfall/M5Cardputer-Yandex-Music.git
     bblanchon/ArduinoJson@^7.4.2
 ```
 
