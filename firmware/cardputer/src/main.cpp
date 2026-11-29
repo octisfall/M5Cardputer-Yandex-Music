@@ -1,0 +1,5149 @@
+#include <algorithm>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#include <ArduinoJson.h>
+#include <M5Cardputer.h>
+#include <lgfx/utility/lgfx_qrcode.h>
+#include <Preferences.h>
+#include <SD.h>
+#include <SPI.h>
+#include <esp_heap_caps.h>
+#include <esp_system.h>
+#if MUSIC_ONLY
+#include <esp_sleep.h>
+#endif
+#include <esp_spi_flash.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <sys/time.h>
+#include <time.h>
+
+#include "diag_log.h"
+#include "music_logo.h"
+#include "music_browse.h"
+#include "music_cache.h"
+#include "network.h"
+#include "system_monitor.h"
+#include "voice_audio.h"
+#include "wireless_disk.h"
+#include "yandex_music.h"
+
+namespace {
+
+constexpr uint32_t SampleRate = 16000;
+constexpr uint32_t MaxSamples = SampleRate * 60;
+constexpr uint32_t CodecWarmupMs = 1000;
+// M5GFX 0.3.0 uses rotation zero for the Cardputer's 240 × 135 landscape display.
+constexpr uint8_t DisplayRotation = 0;
+constexpr size_t BlockSamples = 512;
+constexpr char Recordings[] = "/hermes";
+constexpr int SdClock = 40;
+constexpr int SdMiso = 39;
+constexpr int SdMosi = 14;
+constexpr size_t MeterBars = 15;
+
+struct Theme {
+    const char* name;
+    uint32_t background;
+    uint32_t panel;
+    uint32_t heading;
+    uint32_t text;
+    uint32_t accent;
+    uint32_t signal;
+};
+
+constexpr Theme Themes[] = {
+    {"Glacier", 0xDCEBFF, 0xF9FCFF, 0x0D316A, 0x355478, 0x1257DF, 0xBF2449},
+    {"Midnight", 0x101C2C, 0x1C2D41, 0xF1F6FC, 0xCEE0F1, 0x68E4C4, 0xFF956C},
+    {"Sunset", 0x2D1829, 0x49243D, 0xFFF1DB, 0xFFD8C4, 0xFFB870, 0xFF82A6},
+};
+constexpr Theme MusicTheme{nullptr, 0x101010, 0x242420, MusicLogoYellow, 0xC9C565, MusicLogoYellow, 0xF33E50};
+constexpr Theme WaveTheme{nullptr, 0x180E2B, 0x2E1850, 0xF5E9FF, 0xCFB7E8, 0xCE94FF, 0xFF769F};
+constexpr size_t ThemeCount = sizeof(Themes) / sizeof(Themes[0]);
+
+struct WavHeader {
+    char riff[4] = {'R', 'I', 'F', 'F'};
+    uint32_t riffBytes;
+    char wave[4] = {'W', 'A', 'V', 'E'};
+    char format[4] = {'f', 'm', 't', ' '};
+    uint32_t formatBytes = 16;
+    uint16_t encoding = 1;
+    uint16_t channels = 1;
+    uint32_t sampleRate = SampleRate;
+    uint32_t bytesPerSecond = SampleRate * sizeof(int16_t);
+    uint16_t bytesPerSample = sizeof(int16_t);
+    uint16_t bitsPerSample = 16;
+    char data[4] = {'d', 'a', 't', 'a'};
+    uint32_t dataBytes;
+};
+
+static_assert(sizeof(WavHeader) == 44, "WAV header must be 44 bytes");
+
+File recording;
+char temporaryPath[40];
+char savedPath[40];
+int16_t samples[BlockSamples];
+uint32_t savedSamples = 0;
+bool capturing = false;
+bool keyWasDown = false;
+bool draining = false;
+uint32_t lastCaptureAt = 0;
+uint32_t micStartedAt = 0;
+bool warmingUp = false;
+bool micReady = false;
+enum class Page { Home, History, Notifications, Settings, Themes, Wifi, NetworkName, Password, Reply, TextInput, Phrases, Help, Shade, Voice, Music, Monitor, WirelessDisk,
+#if MUSIC_ONLY
+    MusicHome,
+#endif
+};
+Page page = Page::Home;
+DiskState shownDiskState = DiskState::Closed;
+Page wifiBackPage = Page::Home;
+constexpr int ScreenCount = 4;
+int screenIndex = 0;
+int replyBackScreen = 0;
+std::vector<String> historyIds;
+std::vector<String> historyPreviews;
+int historySelection = 0;
+bool historyLoaded = false;
+bool historyDirty = true;
+std::vector<String> eventTexts;
+std::vector<uint32_t> eventIds;
+std::vector<bool> eventRead;
+int notificationSelection = 0;
+int unreadEvents = 0;
+const char* homeNotice = "";
+WifiScan nearbyWifi{};
+String savedWifi[MaxKnownNetworks];
+size_t savedWifiCount = 0;
+size_t wifiSelection = 0;
+bool listSavedWifi = false;
+bool scanningWifi = false;
+String currentWifi;
+String pendingWifi;
+String failedWifi;
+const char* wifiMessage = "";
+uint32_t nextWifiDisplay = 0;
+uint32_t wifiAttemptedAt = 0;
+String wifiName;
+String wifiInput;
+String messageInput;
+int phraseSelection = 0;
+String latestReply;
+String latestTranscript;
+String latestNoteId;
+String currentSessionId;
+int replyOffset = 0;
+ConnectionState connection = ConnectionState::Offline;
+String serialLine;
+uint8_t themeIndex = 0;
+int shadeSelection = 0;
+uint8_t brightnessPct = 80;
+uint8_t volumeLevel = 8;
+bool silentMode = false;
+uint8_t meter[MeterBars]{};
+uint32_t lastMeterDraw = 0;
+int settingsSelection = 0;
+int themeSelection = 0;
+int batteryLevel = -1;
+uint32_t lastBatteryCheck = 0;
+Preferences preferences;
+LovyanGFX* drawTarget = nullptr;
+uint32_t spaceDownAt = 0;
+uint32_t lastSpaceTap = 0;
+bool spaceHoldStarted = false;
+int spaceTapCount = 0;
+uint32_t doubleTapDeadline = 0;
+String voiceNoteId;
+String voiceSessionId;
+const char* voiceNotice = "";
+bool voicePlayingReply = false;
+bool replyingFromText = false;
+bool textFollowUp = false;
+LikedTrack currentTrack;
+enum class MusicView { Player, Library, SearchInput, SearchResults, OfflineList, CacheSettings, Equalizer, TokenInput };
+MusicView musicView = MusicView::Player;
+MusicView cacheBackView = MusicView::Player;
+bool offlineMode = false;
+bool waveMode = false;
+bool waveNeedsStart = false;
+bool trackRemovedFromLikes = false;
+int8_t musicEq[6] = {0, 0, 0, 0, 0, 0};
+uint8_t musicEqSelection = 0;
+uint8_t musicSettingsSelection = 0;
+uint8_t musicBassLevel = 0;
+String pendingReactionTrack;
+bool pendingReactionRead = false;
+bool reactionKeyWasDown = false;
+bool waveKeyWasDown = false;
+WaveAction queuedWave = WaveAction::Resume;
+uint32_t queuedWavePlayedMs = 0;
+String yandexTokenInput;
+bool musicProgressVisible = true;
+constexpr uint8_t CacheChoices[] = {0, 1, 2, 3, 4, 6, 8, 12, 16};
+constexpr uint8_t DefaultCacheUnits = 3;
+uint8_t musicCacheUnits = DefaultCacheUnits;
+uint32_t shownCacheUsedMB = 0;
+MusicList musicList;
+std::vector<MusicListItem> musicQueue;
+uint8_t musicQuality = 0;
+int musicSelection = 0;
+bool selectLastOnBrowse = false;
+bool musicBrowsing = false;
+uint32_t musicBrowseRequest = 0;
+uint32_t musicBrowseStarted = 0;
+constexpr uint32_t MusicBrowseTimeoutMs = 15000;
+const char* browseNotice = "";
+bool browseBufferingShown = false;
+const char ReconnectingNotice[] = "Reconnecting...";
+const char* browseError = "";
+bool russianMusicSearch = false;
+String musicQuery;
+uint32_t lastMusicTick = 0;
+uint32_t musicResumeMs = 0;
+bool cacheClearArmed = false;
+uint32_t cacheClearArmedAt = 0;
+bool musicPaused = false;
+bool resumeMusicAfterRecording = false;
+String musicResumeNoteId;
+int musicCursor = 0;
+bool musicRequested = false;
+int queuedTrack = -1;
+String queuedMusicId;
+uint32_t queuedMusicResumeMs = 0;
+ReplyAudioState shownMusicState = ReplyAudioState::Idle;
+const char* musicNotice = "";
+const char* musicError = "";
+int musicSkipped = 0;
+constexpr int MaxMusicSkips = 3;
+uint8_t voiceMicLevel = 0;
+uint32_t lastVoiceDraw = 0;
+constexpr int VoiceOrbSize = 68;
+int voiceRadius = -1;
+uint32_t voiceColor = 0;
+bool voiceFilled = false;
+const char* voiceStatus = nullptr;
+int voiceVolume = -1;
+int voiceVolumeDirection = 0;
+uint32_t nextVoiceVolumeStep = 0;
+bool volumeDirty = false;
+uint32_t volumeChangedAt = 0;
+bool brightnessDirty = false;
+uint32_t brightnessChangedAt = 0;
+enum class LevelOverlay { None, Brightness, Volume };
+LevelOverlay levelOverlay = LevelOverlay::None;
+LevelOverlay shownLevelOverlay = LevelOverlay::None;
+int shownLevelValue = 0;
+uint32_t levelOverlayUntil = 0;
+int levelRepeat = 0;
+bool levelArrowLatched = false;
+uint32_t nextLevelRepeat = 0;
+int lastClockMinute = -1;
+int lastSavedHour = -1;
+constexpr uint32_t RecordHoldMs = 1000;
+constexpr uint32_t VoiceHoldMs = 80;
+constexpr uint32_t MinRecordSamples = SampleRate * 3 / 2;
+constexpr uint32_t MinVoiceSamples = BlockSamples * 5;
+constexpr size_t MaxHistoryNotes = 20;
+String deviceFlashLabel = "--";
+uint64_t lastCardFree = 0;
+uint32_t lastFreeCheck = 0;
+bool awaitingReply = false;
+bool replyReady = false;
+int convStage = 0;
+
+int drawReplySegment(const String& text, int y, int& row, uint32_t color, int maxRows = 1000000, bool countOnly = false);
+void showReply();
+String clockText();
+String sanitizeEmoji(const String& text);
+void drawVoice();
+void clearMusicBrowse();
+void applyVolume();
+void drawLevelDots(int x, int y, int dx, int dy, int value, uint32_t activeColor);
+bool prepareMic();
+void stopMic();
+bool audioBusy();
+String newSessionId();
+void writeSessionFile(const String& notePath);
+
+constexpr uint32_t RecordDot = 0xE6444E;
+constexpr uint32_t RecordOrb = 0xE52D46;
+constexpr uint32_t ReplyOrb = 0x2278F6;
+// On the indexed frame, drawing colors are palette slots. The palette stores
+// the same RGB colors as the LCD, including the theme swatches.
+constexpr Theme FrameColors{nullptr, 0, 1, 2, 3, 4, 5};
+constexpr uint32_t FirstSwatch = 6;
+constexpr uint32_t RecordDotIndex = FirstSwatch + ThemeCount;
+constexpr uint32_t RecordOrbIndex = RecordDotIndex + 1;
+constexpr uint32_t ReplyOrbIndex = RecordOrbIndex + 1;
+constexpr uint32_t MusicLogoIndex = ReplyOrbIndex + 1;
+constexpr uint32_t MusicBackdropIndex = MusicLogoIndex + 1;
+constexpr uint32_t QrWhiteIndex = MusicBackdropIndex + 1;
+constexpr uint32_t QrBlackIndex = QrWhiteIndex + 1;
+static_assert(QrBlackIndex < 16, "UI palette must fit in four bits");
+
+LGFX_Sprite* frameBuffer = nullptr;
+uint32_t framesPresented = 0;
+struct ScreenRegion {
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
+ScreenRegion dirtyRegion{};
+
+const Theme& activeTheme() {
+    return page == Page::Music ? (waveMode ? WaveTheme : MusicTheme) : Themes[themeIndex];
+}
+
+const Theme& themeColors() {
+    return frameBuffer ? FrameColors : activeTheme();
+}
+
+uint32_t uiColor(uint32_t index, uint32_t rgb) {
+    return frameBuffer ? index : rgb;
+}
+
+void updateFramePalette(bool dimmed = false) {
+    if (!frameBuffer) {
+        return;
+    }
+    const auto& theme = activeTheme();
+    const auto setColor = [dimmed](size_t index, uint32_t color) {
+        if (dimmed) {
+            color = (color & 0xfefefe) >> 1;
+        }
+        frameBuffer->setPaletteColor(index, color);
+    };
+    const uint32_t colors[] = {theme.background, theme.panel, theme.heading,
+                               theme.text, theme.accent, theme.signal};
+    for (size_t i = 0; i < sizeof(colors) / sizeof(colors[0]); ++i) {
+        setColor(i, colors[i]);
+    }
+    for (size_t i = 0; i < ThemeCount; ++i) {
+        setColor(FirstSwatch + i, Themes[i].accent);
+    }
+    setColor(RecordDotIndex, RecordDot);
+    setColor(RecordOrbIndex, RecordOrb);
+    setColor(ReplyOrbIndex, ReplyOrb);
+    setColor(MusicLogoIndex, MusicLogoYellow);
+    setColor(MusicBackdropIndex, MusicTheme.background);
+    setColor(QrWhiteIndex, 0xFFFFFF);
+    setColor(QrBlackIndex, 0x000000);
+}
+
+void invalidate(int x, int y, int width, int height) {
+    if (!frameBuffer) {
+        return;
+    }
+    const int right = std::min(x + width, static_cast<int>(frameBuffer->width()));
+    const int bottom = std::min(y + height, static_cast<int>(frameBuffer->height()));
+    if (dirtyRegion.right == dirtyRegion.left) {
+        dirtyRegion = {x, y, right, bottom};
+    } else {
+        dirtyRegion.left = std::min(dirtyRegion.left, x);
+        dirtyRegion.top = std::min(dirtyRegion.top, y);
+        dirtyRegion.right = std::max(dirtyRegion.right, right);
+        dirtyRegion.bottom = std::max(dirtyRegion.bottom, bottom);
+    }
+}
+
+void drawDots(LovyanGFX& display, int x, int y, int dx, int dy, int value,
+              uint32_t active, uint32_t outline) {
+    for (int i = 0; i < 10; ++i) {
+        if (i < value) {
+            display.fillCircle(x, y, 3, active);
+        } else {
+            display.drawCircle(x, y, 3, outline);
+        }
+        x += dx;
+        y += dy;
+    }
+}
+
+void paintLevelOverlay(bool icon, bool meter, int value) {
+    auto& display = M5Cardputer.Display;
+    const auto& theme = activeTheme();
+    const int x = display.width() / 2;
+    const int y = display.height() / 2;
+    const uint32_t accent = theme.accent;
+    display.startWrite();
+    if (icon) {
+        display.fillCircle(x, y, 24, theme.panel);
+    }
+    if (icon && levelOverlay == LevelOverlay::Brightness) {
+        display.drawCircle(x, y - 5, 8, accent);
+        display.drawLine(x - 5, y + 1, x - 3, y + 9, accent);
+        display.drawLine(x + 5, y + 1, x + 3, y + 9, accent);
+        display.drawFastHLine(x - 3, y + 9, 7, accent);
+        display.drawFastHLine(x - 2, y + 12, 5, accent);
+        display.drawFastVLine(x, y - 19, 3, accent);
+        display.drawFastHLine(x - 15, y - 5, 3, accent);
+        display.drawFastHLine(x + 13, y - 5, 3, accent);
+        display.drawLine(x - 11, y - 15, x - 9, y - 13, accent);
+        display.drawLine(x + 11, y - 15, x + 9, y - 13, accent);
+    } else if (icon) {
+        display.fillRect(x - 14, y - 5, 8, 11, accent);
+        display.fillTriangle(x - 8, y - 5, x + 1, y - 12, x + 1, y + 12, accent);
+        display.fillTriangle(x - 8, y - 5, x + 1, y + 12, x - 8, y + 5, accent);
+        display.drawLine(x + 5, y - 5, x + 8, y - 2, accent);
+        display.drawFastVLine(x + 8, y - 2, 5, accent);
+        display.drawLine(x + 8, y + 2, x + 5, y + 5, accent);
+        display.drawLine(x + 9, y - 10, x + 13, y - 5, accent);
+        display.drawFastVLine(x + 13, y - 5, 11, accent);
+        display.drawLine(x + 13, y + 5, x + 9, y + 10, accent);
+    }
+    const int meterX = display.width() - 12;
+    const int meterY = y + 31;
+    const uint32_t rail = (theme.panel & 0xfefefe) >> 1;
+    if (meter) {
+        display.fillRoundRect(meterX - 7, meterY - 68, 15, 75, 6, rail);
+        drawDots(display, meterX, meterY, 0, -7, value, accent, theme.text);
+    } else {
+        for (int i = std::min(value, shownLevelValue); i < std::max(value, shownLevelValue); ++i) {
+            const int dotY = meterY - i * 7;
+            display.fillCircle(meterX, dotY, 3, i < value ? accent : rail);
+            if (i >= value) {
+                display.drawCircle(meterX, dotY, 3, theme.text);
+            }
+        }
+    }
+    display.endWrite();
+}
+
+void presentFrame() {
+    if (!frameBuffer) {
+        return;
+    }
+    auto& display = M5Cardputer.Display;
+    const bool overlay = levelOverlay != LevelOverlay::None;
+    const bool wasOverlay = shownLevelOverlay != LevelOverlay::None;
+    const bool modeChanged = levelOverlay != shownLevelOverlay;
+    const int value = levelOverlay == LevelOverlay::Brightness ? (brightnessPct + 5) / 10 : volumeLevel;
+    if (overlay != wasOverlay) {
+        dirtyRegion = {0, 0, display.width(), display.height()};
+    }
+    const bool background = dirtyRegion.right > dirtyRegion.left;
+    const auto overlaps = [background](int left, int top, int right, int bottom) {
+        return background && dirtyRegion.left < right && dirtyRegion.right > left
+            && dirtyRegion.top < bottom && dirtyRegion.bottom > top;
+    };
+    const int centerX = display.width() / 2;
+    const int centerY = display.height() / 2;
+    const bool icon = modeChanged || overlaps(centerX - 24, centerY - 24, centerX + 25, centerY + 25);
+    const bool meter = modeChanged || overlaps(display.width() - 19, centerY - 37, display.width() - 4, centerY + 38);
+    const bool hud = overlay && (icon || meter || shownLevelValue != value);
+    if (!background && !hud) {
+        return;
+    }
+    display.waitDisplay();
+    if (background) {
+        if (overlay) {
+            updateFramePalette(true);
+        }
+        display.setClipRect(dirtyRegion.left, dirtyRegion.top, dirtyRegion.right - dirtyRegion.left,
+                            dirtyRegion.bottom - dirtyRegion.top);
+        frameBuffer->pushSprite(0, 0);
+        display.waitDMA();
+        display.clearClipRect();
+        if (overlay) {
+            updateFramePalette();
+        }
+    }
+    if (hud) {
+        paintLevelOverlay(icon, meter, value);
+    }
+    shownLevelOverlay = levelOverlay;
+    shownLevelValue = value;
+    dirtyRegion = {};
+    ++framesPresented;
+}
+
+void drawText(const char* value, int x, int y, int width, float maxSize, uint32_t color) {
+    auto& display = *drawTarget;
+    const bool useUnicodeFont = display.getFont() == &fonts::Font0
+        && std::any_of(value, value + std::strlen(value), [](unsigned char ch) { return ch >= 0x80; });
+    if (useUnicodeFont) {
+        display.setFont(&fonts::efontJA_12);
+        y -= 2;
+    }
+    display.setTextSize(1);
+    display.setTextColor(color);
+    if (!useUnicodeFont && maxSize >= 2 && display.textWidth(value) * 2 <= width) {
+        display.setTextSize(2);
+    }
+    if (display.textWidth(value) <= width) {
+        display.drawString(value, x, y);
+    } else {
+        String label(value);
+        do {
+            size_t end = label.length() - 1;
+            while (end > 0 && (static_cast<uint8_t>(label[end]) & 0xC0) == 0x80) {
+                --end;
+            }
+            label.remove(end);
+        } while (!label.isEmpty() && display.textWidth(label + "...") > width);
+        label += "...";
+        display.drawString(label, x, y);
+    }
+    if (useUnicodeFont) {
+        display.setFont(&fonts::Font0);
+    }
+}
+
+void drawBattery() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int x = display.width() - 42;
+    display.fillRect(x - 2, 3, 46, 11, theme.background);
+    display.drawRect(x, 5, 12, 7, theme.text);
+    display.fillRect(x + 12, 7, 2, 3, theme.text);
+    invalidate(x - 2, 3, 46, 11);
+    if (batteryLevel >= 0) {
+        const int fill = std::max(0, std::min(10, batteryLevel / 10));
+        if (fill > 0) {
+            display.fillRect(x + 1, 6, fill, 5, batteryLevel <= 20 ? theme.signal : theme.accent);
+        }
+        char label[8];
+        snprintf(label, sizeof(label), "%d", batteryLevel);
+        drawText(label, x + 16, 5, 26, 1, theme.text);
+    } else {
+        drawText("--", x + 16, 5, 26, 1, theme.text);
+    }
+}
+
+void drawSmallMusicLogo(int left, int top, uint32_t color) {
+    constexpr int stride = (MusicLogoSize + 7) / 8;
+    for (int y = 0; y < MusicLogoSize; y += 2) {
+        for (int x = 0; x < MusicLogoSize; x += 2) {
+            if (MusicLogoMask[y * stride + x / 8] & (0x80 >> (x % 8))) {
+                drawTarget->drawPixel(left + x / 2, top + y / 2, color);
+            }
+        }
+    }
+}
+
+void drawStatusBar() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.startWrite();
+    display.fillRect(0, 0, display.width(), 16, theme.background);
+    const bool online = !currentWifi.isEmpty();
+    const bool sharing = page == Page::WirelessDisk && wirelessDiskState() == DiskState::Ready;
+    for (int i = 0; i < 3; ++i) {
+        const int height = 4 + i * 3;
+        display.fillRect(7 + i * 4, 13 - height, 3, height, (online || sharing) ? theme.accent : theme.text);
+    }
+    String status;
+    if (sharing) {
+        status = "File sharing";
+    } else if (connection == ConnectionState::Sending) {
+        status = "Sending...";
+    } else if (connection == ConnectionState::Waiting) {
+        status = "Thinking...";
+    } else {
+#if MUSIC_ONLY
+        status = online ? currentWifi : "Offline";
+#else
+        status = online ? (bridgePaired() ? currentWifi : "No device key") : "Offline";
+#endif
+    }
+    const bool backgroundMusic = page != Page::Music && musicRequested && !musicPaused
+        && replyAudioState() == ReplyAudioState::Playing;
+    drawText(status.c_str(), 24, 5, display.width() - (backgroundMusic ? 136 : 120),
+             1, online ? theme.heading : theme.text);
+    if (backgroundMusic) {
+        const int logo = display.width() - 111;
+        display.fillRoundRect(logo - 1, 0, 16, 16, 2, uiColor(MusicBackdropIndex, MusicTheme.background));
+        drawSmallMusicLogo(logo, 1, uiColor(MusicLogoIndex, MusicLogoYellow));
+    }
+    drawText(clockText().c_str(), display.width() - 94, 5, 30, 1, online ? theme.heading : theme.text);
+    if (unreadEvents > 0) {
+        const int bellX = display.width() - 60;
+        const uint32_t red = uiColor(RecordDotIndex, RecordDot);
+        display.fillRoundRect(bellX - 2, 4, 5, 6, 2, red);
+        display.drawFastHLine(bellX - 3, 10, 7, red);
+        display.drawPixel(bellX, 12, red);
+    }
+    const int dotX = display.width() - 50;
+    if (capturing) {
+        display.fillCircle(dotX, 8, 4, uiColor(RecordDotIndex, RecordDot));
+    } else {
+        display.drawCircle(dotX, 8, 4, uiColor(RecordDotIndex, RecordDot));
+    }
+    drawBattery();
+    display.endWrite();
+    invalidate(0, 0, display.width(), 16);
+}
+
+void pageFrame(const char* title) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.startWrite();
+    updateFramePalette();
+    display.fillScreen(theme.background);
+    invalidate(0, 0, display.width(), display.height());
+    display.fillRoundRect(3, 19, display.width() - 6, display.height() - 22, 6, theme.panel);
+    display.setTextDatum(textdatum_t::top_left);
+    display.setFont(&fonts::Font0);
+    drawStatusBar();
+    if (title && *title) {
+        drawText(title, 8, 24, display.width() - 16, 1, theme.heading);
+    }
+    display.endWrite();
+}
+
+void screen(const char* title, const char* message, bool highlight = false, int titleY = 45) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.startWrite();
+    updateFramePalette();
+    display.fillScreen(theme.background);
+    invalidate(0, 0, display.width(), display.height());
+    display.fillRoundRect(3, 19, display.width() - 6, display.height() - 22, 6, theme.panel);
+    display.setTextDatum(textdatum_t::top_left);
+    display.setFont(&fonts::Font0);
+    drawStatusBar();
+    drawText(title, 8, titleY, display.width() - 16, 2, highlight ? theme.signal : theme.heading);
+    if (message && *message) {
+        drawText(message, 8, titleY + 24, display.width() - 16, 1, theme.text);
+    }
+    display.endWrite();
+    Serial.printf("%s | %s\n", title, message ? message : "");
+}
+
+void drawMeter() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int width = display.width() - 16;
+    const int stride = width / MeterBars;
+    const int y = (display.height() + 52) / 2;
+    constexpr int height = 33;
+    display.fillRect(8, y - 16, width, height, theme.panel);
+    for (size_t i = 0; i < MeterBars; ++i) {
+        const int barHeight = 3 + meter[i];
+        display.fillRoundRect(8 + i * stride, y - barHeight / 2, stride - 2, barHeight, 2, theme.accent);
+    }
+    invalidate(8, y - 16, width, height);
+}
+
+void updateMeter() {
+    if (page == Page::Voice) {
+        voiceMicLevel = std::max<int>(pcmLevel(samples, BlockSamples, 3500), voiceMicLevel * 3 / 4);
+        return;
+    }
+    for (size_t bar = 0; bar < MeterBars; ++bar) {
+        int peak = 0;
+        for (size_t i = bar * BlockSamples / MeterBars; i < (bar + 1) * BlockSamples / MeterBars; ++i) {
+            const int sample = samples[i];
+            peak = std::max(peak, sample < 0 ? -sample : sample);
+        }
+        meter[bar] = std::max(std::min(28, peak / 240), meter[bar] * 3 / 4);
+    }
+    if (millis() - lastMeterDraw >= 65) {
+        lastMeterDraw = millis();
+        drawMeter();
+    }
+}
+
+void drawScreenDots() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int startX = display.width() / 2 - ScreenCount * 4 + 4;
+    for (int i = 0; i < ScreenCount; ++i) {
+        const int x = startX + i * 8;
+        display.fillCircle(x, 128, 2, theme.panel);
+        display.fillCircle(x, 128, i == screenIndex ? 2 : 1, i == screenIndex ? theme.accent : theme.text);
+    }
+}
+
+struct HomeStats {
+    unsigned recordings = 0;
+    unsigned pending = 0;
+    uint64_t totalBytes = 0;
+    uint64_t freeBytes = UINT64_MAX;
+};
+
+HomeStats homeStatsCache;
+bool homeStatsLoaded = false;
+
+HomeStats gatherHomeStats() {
+    HomeStats stats;
+    if (!takeCard()) {
+        return stats;
+    }
+    if (mountCard()) {
+        File directory = SD.open(Recordings);
+        if (directory && directory.isDirectory()) {
+            for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+                const String name = entry.name();
+                if (!entry.isDirectory() && name.endsWith(".wav")) {
+                    ++stats.recordings;
+                    const String id = name.substring(0, name.length() - 4);
+                    if (!SD.exists(String(Recordings) + "/" + id + ".txt")) {
+                        ++stats.pending;
+                    }
+                } else if (!entry.isDirectory() && name.endsWith(".msg")) {
+                    const String id = name.substring(0, name.length() - 4);
+                    if (!SD.exists(String(Recordings) + "/" + id + ".txt")) {
+                        ++stats.pending;
+                    }
+                }
+                entry.close();
+            }
+        }
+        directory.close();
+        stats.totalBytes = SD.totalBytes();
+        stats.freeBytes = stats.totalBytes - std::min(stats.totalBytes, SD.usedBytes());
+        unmountCard();
+    }
+    releaseCard();
+    return stats;
+}
+
+String formatBytes(uint64_t bytes) {
+    if (bytes >= 1073741824ULL) {
+        return String(static_cast<double>(bytes) / 1073741824.0, 1) + " GB";
+    }
+    return String(static_cast<unsigned long>(bytes / 1048576)) + " MB";
+}
+
+String formatBytesCompact(uint64_t bytes) {
+    if (bytes >= 1073741824ULL) {
+        return String(static_cast<double>(bytes) / 1073741824.0, 1) + "G";
+    }
+    return String(static_cast<unsigned long>(bytes / 1048576)) + "M";
+}
+
+String clockText() {
+    const time_t now = time(nullptr);
+    if (now < 1700000000) {
+        return "--:--";
+    }
+    tm parts{};
+    localtime_r(&now, &parts);
+    char label[6];
+    snprintf(label, sizeof(label), "%02d:%02d", parts.tm_hour, parts.tm_min);
+    return String(label);
+}
+
+void drawWidget(int x, int y, int w, int h, const char* label, const String& value) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.fillRoundRect(x, y, w, h, 4, theme.background);
+    drawText(label, x + 6, y + 3, w - 12, 1, theme.text);
+    drawText(value.c_str(), x + 6, y + 14, w - 12, 2, theme.heading);
+}
+
+void updateDeviceFlash() {
+    const uint32_t used = ESP.getSketchSize();
+    deviceFlashLabel = String(static_cast<double>(used) / 1048576.0, 1) + "M app";
+}
+
+void drawFreeWidget(int x, int y, int w, int h, uint64_t freeBytes) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    invalidate(x, y, w, h);
+    display.fillRoundRect(x, y, w, h, 4, theme.background);
+    drawText("Hermes / SD", x + 6, y + 2, w - 12, 1, theme.text);
+    drawText(deviceFlashLabel.c_str(), x + 6, y + 12, w - 12, 1, theme.heading);
+    const String card = freeBytes == UINT64_MAX ? String("-- SD") : formatBytesCompact(freeBytes) + " SD";
+    drawText(card.c_str(), x + 6, y + 22, w - 12, 1, theme.heading);
+}
+
+void drawHomeNotice() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    invalidate(8, 108, display.width() - 16, 16);
+    display.fillRect(8, 108, display.width() - 16, 16, theme.panel);
+    drawText("M", 8, 112, 7, 1, theme.text);
+    display.fillRoundRect(18, 108, 16, 16, 3, uiColor(MusicBackdropIndex, MusicTheme.background));
+    drawSmallMusicLogo(19, 109, uiColor(MusicLogoIndex, MusicLogoYellow));
+    drawText("U", 43, 112, 7, 1, theme.text);
+    display.drawRoundRect(53, 108, 16, 16, 3, theme.accent);
+    display.drawRect(58, 114, 6, 7, theme.accent);
+    display.drawRect(59, 111, 4, 4, theme.accent);
+    if (homeNotice && *homeNotice) {
+        drawText(homeNotice, 75, 112, display.width() - 83, 1, theme.accent);
+    }
+}
+
+void drawDiskQr(const char* payload, int x, int y) {
+    constexpr int Version = 4;
+    constexpr int Scale = 2;
+    constexpr int Quiet = 4;
+    uint8_t bits[((Version * 4 + 17) * (Version * 4 + 17) + 7) / 8];
+    QRCode qr{};
+    if (lgfx_qrcode_initText(&qr, bits, Version, 0, payload) != 0) {
+        return;
+    }
+    auto& display = *drawTarget;
+    const int width = (qr.size + 2 * Quiet) * Scale;
+    display.fillRect(x, y, width, width, uiColor(QrWhiteIndex, 0xFFFFFF));
+    const auto black = uiColor(QrBlackIndex, 0x000000);
+    display.startWrite();
+    for (int row = 0; row < qr.size; ++row) {
+        for (int column = 0; column < qr.size; ++column) {
+            if (lgfx_qrcode_getModule(&qr, column, row)) {
+                display.fillRect(x + (column + Quiet) * Scale, y + (row + Quiet) * Scale,
+                                 Scale, Scale, black);
+            }
+        }
+    }
+    display.endWrite();
+}
+
+void showWirelessDisk() {
+    shownDiskState = wirelessDiskState();
+    if (shownDiskState != DiskState::Ready) {
+        const char* message = "Starting Wi-Fi...";
+        if (shownDiskState == DiskState::NoCard) {
+            message = "Check microSD";
+        } else if (shownDiskState == DiskState::Failed) {
+            message = "Could not start Wi-Fi";
+        } else if (shownDiskState == DiskState::Stopping) {
+            message = "Turning Wi-Fi off...";
+        }
+        screen("Wireless drive", message);
+        return;
+    }
+    pageFrame(nullptr);
+    const auto& theme = themeColors();
+    drawText("1  Join Wi-Fi", 19, 19, 103, 1, theme.heading);
+    drawText("2  Open files", 139, 19, 103, 1, theme.heading);
+    char payload[64];
+    snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:%s;P:%s;;", wirelessDiskName(), wirelessDiskPassword());
+    drawDiskQr(payload, 19, 29);
+    drawDiskQr(DiskUrl, 139, 29);
+    drawText(wirelessDiskName(), 9, 111, 125, 1, theme.text);
+    drawText(wirelessDiskPassword(), 9, 121, 125, 1, theme.text);
+    drawText(DiskHost, 139, 111, 96, 1, theme.text);
+    drawText("U / Esc  Exit", 139, 121, 96, 1, theme.text);
+}
+
+void enterWirelessDisk() {
+    cancelReplyAudio();
+    musicRequested = false;
+    resumeMusicAfterRecording = false;
+    musicResumeNoteId = "";
+    clearMusicBrowse();
+    queuedTrack = -1;
+    musicPaused = false;
+    musicResumeMs = 0;
+    page = Page::WirelessDisk;
+    openWirelessDisk();
+    showWirelessDisk();
+}
+
+void showHome() {
+    pageFrame(nullptr);
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int width = display.width();
+    if (!homeStatsLoaded) {
+        const HomeStats fresh = gatherHomeStats();
+        if (fresh.freeBytes != UINT64_MAX) {
+            homeStatsCache = fresh;
+            homeStatsLoaded = true;
+        }
+    }
+    const HomeStats& stats = homeStatsCache;
+    display.startWrite();
+    lastCardFree = stats.freeBytes;
+    drawWidget(8, 24, 70, 32, "Unsent", String(stats.pending));
+    drawWidget(82, 24, 70, 32, "Notes", String(stats.recordings));
+    drawFreeWidget(156, 24, width - 164, 32, lastCardFree);
+    display.fillRoundRect(8, 60, width - 16, 46, 4, theme.background);
+    if (replyReady) {
+        display.fillCircle(18, 67, 3, theme.accent);
+        drawText("New reply - press DOWN", 26, 64, width - 40, 1, theme.accent);
+    } else {
+        drawText("Last reply", 14, 64, width - 28, 1, theme.text);
+    }
+    if (!latestReply.isEmpty()) {
+        display.setFont(&fonts::efontJA_12);
+        display.setTextSize(1);
+        int row = 0;
+        const int savedOffset = replyOffset;
+        replyOffset = 0;
+        drawReplySegment(sanitizeEmoji(latestReply), 78, row, theme.heading, 2);
+        replyOffset = savedOffset;
+        display.setFont(&fonts::Font0);
+    } else {
+        drawText("Hold SPACE 1s to record", 14, 80, width - 28, 1, theme.text);
+    }
+    display.endWrite();
+    drawHomeNotice();
+    drawScreenDots();
+    Serial.printf("%s | %s\n", currentWifi.isEmpty() ? "Offline recorder" : "Voice notes", homeNotice);
+}
+
+constexpr const char* SettingsLabels[] = {"Wi-Fi networks", "Color theme", "System monitor", "Help"};
+constexpr int SettingsItems = sizeof(SettingsLabels) / sizeof(SettingsLabels[0]);
+
+constexpr const char* QuickPhrases[] = {
+    "Что у меня сегодня по задачам?",
+    "Какие расходы за этот месяц?",
+    "Сколько денег на счетах?",
+    "Какая сейчас погода?",
+    "Добавь задачу: купить молоко",
+};
+constexpr int QuickPhraseCount = 5;
+
+void drawSettingsRow(int i) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 40 + i * 18;
+    const bool selected = i == settingsSelection;
+    invalidate(6, y - 2, display.width() - 12, 17);
+    display.fillRect(6, y - 2, display.width() - 12, 17, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 16, 4, theme.background);
+    }
+    drawText(SettingsLabels[i], 14, y, display.width() - 28, 1, selected ? theme.accent : theme.heading);
+}
+
+void showSettings() {
+    settingsSelection = 0;
+    pageFrame("Settings");
+    for (int i = 0; i < SettingsItems; ++i) {
+        drawSettingsRow(i);
+    }
+    drawScreenDots();
+    Serial.println("Settings");
+}
+
+struct MonitorHistory {
+    static constexpr int Capacity = 48;
+    uint8_t values[Capacity]{};
+    int next = 0;
+    int count = 0;
+
+    void push(uint8_t value) {
+        values[next] = value;
+        next = (next + 1) % Capacity;
+        count = std::min(count + 1, int(Capacity));
+    }
+
+    uint8_t at(int i) const {
+        return values[(next - count + i + Capacity) % Capacity];
+    }
+};
+
+enum class MonitorTab { CPU, RAM, Storage };
+constexpr int MonitorBodyTop = 42;
+constexpr int MonitorDetailTop = 139;
+constexpr int MonitorLineHeight = 12;
+MonitorTab monitorTab = MonitorTab::CPU;
+bool monitorRunning = false;
+MonitorHistory cpuHistory;
+MonitorHistory heapHistory;
+CpuSample cpuSample;
+RamDetails ramDetails;
+FlashLayout flashLayout;
+bool monitorFlashLoaded = false;
+int monitorTaskOffset = 0;
+int monitorRamScroll = 0;
+int monitorStorageScroll = 0;
+int monitorScrollDirection = 0;
+uint32_t monitorHeap = 0;
+uint32_t monitorHeapFree = 0;
+uint32_t monitorHeapMin = 0;
+uint32_t monitorHeapLargest = 0;
+uint32_t nextMonitorSample = 0;
+uint32_t nextMonitorScroll = 0;
+uint32_t nextRamDetailsSample = 0;
+uint32_t nextStorageSample = 0;
+size_t monitorLogBytes = 0;
+size_t monitorOldLogBytes = 0;
+
+void drawMonitorGraph(const MonitorHistory& history, int y, int height) {
+    if (y + height <= MonitorBodyTop) {
+        return;
+    }
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int x = 10;
+    const int width = display.width() - 20;
+    display.fillRoundRect(x, y, width, height, 3, theme.background);
+    for (int line = 1; line < 4; ++line) {
+        display.drawFastHLine(x + 2, y + line * (height - 1) / 4, width - 4, theme.panel);
+    }
+    int previousX = 0;
+    int previousY = 0;
+    for (int i = 0; i < history.count; ++i) {
+        const int pointX = x + 2 + (MonitorHistory::Capacity - history.count + i) * (width - 5)
+            / (MonitorHistory::Capacity - 1);
+        const int pointY = y + height - 3 - history.at(i) * (height - 5) / 100;
+        if (i) {
+            display.drawLine(previousX, previousY, pointX, pointY, theme.accent);
+        }
+        display.drawPixel(pointX, pointY, theme.accent);
+        previousX = pointX;
+        previousY = pointY;
+    }
+}
+
+void drawMonitorCpu() {
+    const auto& theme = themeColors();
+    const int width = drawTarget->width();
+    char summary[42];
+    if (cpuSample.available) {
+        snprintf(summary, sizeof(summary), "CPU %u%%   C0 %u%%  C1 %u%%",
+                 cpuSample.load, cpuSample.core[0], cpuSample.core[1]);
+    } else {
+        snprintf(summary, sizeof(summary), "Sampling CPU...");
+    }
+    drawText(summary, 11, 43, width - 22, 1, theme.heading);
+    drawMonitorGraph(cpuHistory, 55, 33);
+    constexpr int Rows = 3;
+    for (int row = 0; row < Rows && size_t(monitorTaskOffset + row) < cpuSample.taskCount; ++row) {
+        const auto& task = cpuSample.tasks[monitorTaskOffset + row];
+        const int y = 95 + row * 11;
+        char percent[8];
+        snprintf(percent, sizeof(percent), "%u%%", task.load);
+        drawText(task.name, 12, y, width - 60, 1, theme.text);
+        drawText(percent, width - 42, y, 30, 1, theme.accent);
+    }
+}
+
+String heapKiB(uint32_t bytes) {
+    return String(bytes / 1024) + " KiB";
+}
+
+String monitorBytes(uint32_t bytes) {
+    if (bytes < 1024) {
+        return String(bytes) + " B";
+    }
+    return String(bytes / 1024.0f, 1) + " KiB";
+}
+
+int monitorBodyBottom() {
+    return drawTarget->height() - 6;
+}
+
+int monitorScrollLimit(int detailRows) {
+    return std::max(0, MonitorDetailTop + detailRows * MonitorLineHeight - monitorBodyBottom());
+}
+
+int ramDetailRows() {
+    return 5 + ramDetails.stackCount;
+}
+
+int storageDetailRows() {
+    return 3 + flashLayout.count * 2 + (monitorLogBytes || monitorOldLogBytes)
+        + (monitorLogBytes > 0) + (monitorOldLogBytes > 0);
+}
+
+bool monitorDetailVisible(int row, int scroll) {
+    const int y = MonitorDetailTop + row * MonitorLineHeight - scroll;
+    return y + MonitorLineHeight > MonitorBodyTop && y < monitorBodyBottom();
+}
+
+void drawMonitorDetail(int row, int scroll, const char* label, const String& value, bool heading = false) {
+    if (!monitorDetailVisible(row, scroll)) {
+        return;
+    }
+    const int y = MonitorDetailTop + row * MonitorLineHeight - scroll;
+    const auto& theme = themeColors();
+    const int right = drawTarget->width() - 16;
+    drawTarget->setTextSize(1);
+    const int valueWidth = drawTarget->textWidth(value);
+    drawText(label, 11, y, right - 11 - (valueWidth ? valueWidth + 6 : 0), 1,
+             heading ? theme.heading : theme.text);
+    if (valueWidth) {
+        drawText(value.c_str(), right - valueWidth, y, valueWidth, 1, theme.accent);
+    }
+}
+
+void drawMonitorScrollbar(int scroll, int limit) {
+    if (!limit) {
+        return;
+    }
+    const auto& theme = themeColors();
+    const int x = drawTarget->width() - 8;
+    const int height = monitorBodyBottom() - MonitorBodyTop;
+    const int thumb = std::max(8, height * height / (height + limit));
+    drawTarget->drawFastVLine(x, MonitorBodyTop, height, theme.background);
+    drawTarget->drawFastVLine(x, MonitorBodyTop + scroll * (height - thumb) / limit, thumb, theme.accent);
+}
+
+void drawMonitorRam() {
+    const auto& theme = themeColors();
+    const int width = drawTarget->width();
+    const int scroll = monitorRamScroll;
+    if (scroll < MonitorDetailTop - MonitorBodyTop) {
+        const String used = "Heap used " + heapKiB(monitorHeap - monitorHeapFree) + " / " + heapKiB(monitorHeap);
+        drawText(used.c_str(), 11, 43 - scroll, width - 22, 1, theme.heading);
+        drawMonitorGraph(heapHistory, 55 - scroll, 45);
+        const String low = "Free " + heapKiB(monitorHeapFree) + "  Min " + heapKiB(monitorHeapMin);
+        const String block = "Largest block " + heapKiB(monitorHeapLargest);
+        drawText(low.c_str(), 11, 107 - scroll, width - 22, 1, theme.text);
+        drawText(block.c_str(), 11, 119 - scroll, width - 22, 1, theme.text);
+    }
+    if (scroll) {
+        drawMonitorDetail(0, scroll, "Static DRAM", monitorBytes(ramDetails.staticData));
+        drawMonitorDetail(1, scroll, "PSRAM used / total", ramDetails.psramTotal
+            ? heapKiB(ramDetails.psramUsed) + " / " + heapKiB(ramDetails.psramTotal) : String("None"));
+        drawMonitorDetail(2, scroll, "Display pixel buffer", frameBuffer
+            ? monitorBytes((width + 1) / 2 * drawTarget->height()) : String("Direct"));
+        drawMonitorDetail(3, scroll, "Tasks shown",
+                          String(ramDetails.stackCount) + " / " + String(ramDetails.totalTasks));
+        drawMonitorDetail(4, scroll, "Task stacks", "Peak / reserved", true);
+        for (size_t i = 0; i < ramDetails.stackCount; ++i) {
+            if (monitorDetailVisible(5 + i, scroll)) {
+                const auto& task = ramDetails.stacks[i];
+                drawMonitorDetail(5 + i, scroll, task.name,
+                                  monitorBytes(task.peak) + " / " + monitorBytes(task.reserved));
+            }
+        }
+    }
+    drawMonitorScrollbar(scroll, monitorScrollLimit(ramDetailRows()));
+}
+
+void drawMonitorStorage() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int x = 10;
+    const int width = display.width() - 20;
+    const int scroll = monitorStorageScroll;
+    const uint32_t unassigned = flashLayout.total - std::min(flashLayout.total, flashLayout.assigned);
+    if (scroll < MonitorDetailTop - MonitorBodyTop) {
+        const String flash = "Flash " + String(flashLayout.total / 1048576) + "M / "
+            + String(double(unassigned) / 1048576, 2) + "M unassigned";
+        drawText(flash.c_str(), x, 44 - scroll, width, 1, theme.heading);
+        display.fillRoundRect(x, 56 - scroll, width, 10, 2, theme.background);
+        if (flashLayout.total) {
+            const int prefix = uint64_t(flashLayout.bootArea) * width / flashLayout.total;
+            display.fillRect(x, 56 - scroll, prefix, 10, theme.text);
+            for (size_t i = 0; i < flashLayout.count; ++i) {
+                const auto& segment = flashLayout.segments[i];
+                const int left = uint64_t(segment.offset) * width / flashLayout.total;
+                const int right = uint64_t(segment.offset + segment.size) * width / flashLayout.total;
+                const uint32_t color = segment.runningApp ? theme.accent
+                    : (segment.kind == FlashKind::App ? theme.heading : theme.text);
+                display.fillRect(x + left, 56 - scroll, std::max(1, right - left - 1), 10, color);
+            }
+        }
+        const String app = "Hermes image " + heapKiB(flashLayout.appImage);
+        drawText(app.c_str(), x, 72 - scroll, width, 1, theme.text);
+
+        const uint64_t sdTotal = homeStatsCache.totalBytes;
+        if (sdTotal && homeStatsCache.freeBytes != UINT64_MAX) {
+            const uint64_t sdUsed = sdTotal - std::min(sdTotal, homeStatsCache.freeBytes);
+            const String sd = "microSD " + formatBytes(sdUsed) + " / " + formatBytes(sdTotal);
+            drawText(sd.c_str(), x, 94 - scroll, width, 1, theme.heading);
+            display.fillRoundRect(x, 108 - scroll, width, 10, 2, theme.background);
+            const int occupied = sdUsed * width / sdTotal;
+            if (occupied) {
+                display.fillRoundRect(x, 108 - scroll, occupied, 10, 2, theme.accent);
+            }
+        } else {
+            drawText("No microSD stats", x, 96 - scroll, width, 1, theme.text);
+        }
+    }
+
+    if (!scroll) {
+        drawMonitorScrollbar(0, monitorScrollLimit(storageDetailRows()));
+        return;
+    }
+    int row = 0;
+    drawMonitorDetail(row++, scroll, "Internal flash", "Reserved", true);
+    drawMonitorDetail(row++, scroll, "Boot + partition table", heapKiB(flashLayout.bootArea));
+    for (size_t i = 0; i < flashLayout.count; ++i) {
+        const auto& segment = flashLayout.segments[i];
+        if (monitorDetailVisible(row, scroll)) {
+            char title[38];
+            snprintf(title, sizeof(title), "%s%s", segment.label, segment.runningApp ? " (running)" : "");
+            drawMonitorDetail(row, scroll, title, heapKiB(segment.size), true);
+        }
+        if (!monitorDetailVisible(++row, scroll)) {
+            ++row;
+            continue;
+        }
+        const char* description = "Data partition";
+        String usage;
+        switch (segment.kind) {
+        case FlashKind::App:
+            description = segment.usageKnown ? "  Firmware image"
+                : (segment.hasImageHeader ? "  Image size unavailable" : "  No app header");
+            if (segment.usageKnown) {
+                usage = monitorBytes(segment.used);
+            }
+            break;
+        case FlashKind::Nvs:
+            description = segment.usageKnown ? "  NVS entries used" : "  Settings (NVS)";
+            if (segment.usageKnown) {
+                usage = String(segment.used) + " / " + String(segment.capacity);
+            }
+            break;
+        case FlashKind::Ota: description = "  Boot selection"; break;
+        case FlashKind::Spiffs:
+            description = segment.usageKnown ? "  FS used / total" : "  Filesystem unavailable";
+            if (segment.usageKnown) {
+                usage = heapKiB(segment.used) + " / " + heapKiB(segment.capacity);
+            }
+            break;
+        case FlashKind::CoreDump:
+            description = segment.usageKnown ? "  Crash dump" : "  No readable crash dump";
+            if (segment.usageKnown) {
+                usage = monitorBytes(segment.used);
+            }
+            break;
+        case FlashKind::Other: break;
+        }
+        drawMonitorDetail(row++, scroll, description, usage);
+    }
+    drawMonitorDetail(row++, scroll, "Unassigned", heapKiB(unassigned));
+    if (monitorLogBytes || monitorOldLogBytes) {
+        drawMonitorDetail(row++, scroll, "Diagnostic files", "", true);
+    }
+    if (monitorLogBytes) {
+        drawMonitorDetail(row++, scroll, "  hermes.log", monitorBytes(monitorLogBytes));
+    }
+    if (monitorOldLogBytes) {
+        drawMonitorDetail(row++, scroll, "  hermes.old", monitorBytes(monitorOldLogBytes));
+    }
+    drawMonitorScrollbar(scroll, monitorScrollLimit(storageDetailRows()));
+}
+
+void drawMonitorBody() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int width = display.width() - 12;
+    const int height = monitorBodyBottom() - MonitorBodyTop;
+    display.startWrite();
+    display.setClipRect(6, MonitorBodyTop, width, height);
+    display.fillRect(6, MonitorBodyTop, width, height, theme.panel);
+    display.setTextDatum(textdatum_t::top_left);
+    display.setFont(&fonts::Font0);
+    switch (monitorTab) {
+    case MonitorTab::CPU: drawMonitorCpu(); break;
+    case MonitorTab::RAM: drawMonitorRam(); break;
+    case MonitorTab::Storage: drawMonitorStorage(); break;
+    }
+    display.clearClipRect();
+    display.endWrite();
+    invalidate(6, MonitorBodyTop, width, height);
+}
+
+void drawMonitorTabs() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    constexpr const char* labels[] = {"CPU", "RAM", "Storage"};
+    const int cell = (display.width() - 14) / 3;
+    display.startWrite();
+    display.fillRect(7, 22, 3 * cell, 15, theme.panel);
+    for (int i = 0; i < 3; ++i) {
+        const int x = 7 + i * cell;
+        const bool selected = i == int(monitorTab);
+        if (selected) {
+            display.fillRoundRect(x, 22, cell - 2, 15, 3, theme.background);
+            display.drawFastHLine(x + 4, 36, cell - 10, theme.accent);
+        }
+        drawText(labels[i], x + 8, 26, cell - 14, 1, selected ? theme.accent : theme.text);
+    }
+    display.endWrite();
+    invalidate(7, 22, 3 * cell, 15);
+}
+
+void sampleMonitorRam() {
+    multi_heap_info_t heap{};
+    heap_caps_get_info(&heap, MALLOC_CAP_INTERNAL);
+    monitorHeap = heap.total_allocated_bytes + heap.total_free_bytes;
+    monitorHeapFree = heap.total_free_bytes;
+    monitorHeapMin = heap.minimum_free_bytes;
+    monitorHeapLargest = heap.largest_free_block;
+    if (monitorHeap) {
+        heapHistory.push((monitorHeap - monitorHeapFree) * 100 / monitorHeap);
+    }
+}
+
+void sampleMonitorRamDetails() {
+    collectRamDetails(ramDetails);
+    monitorRamScroll = std::min(monitorRamScroll, monitorScrollLimit(ramDetailRows()));
+}
+
+bool sampleMonitorFlashUsage() {
+    const bool changed = updateFlashUsage(flashLayout);
+    size_t logBytes, oldLogBytes;
+    diagLogFileSizes(logBytes, oldLogBytes);
+    const bool logsChanged = logBytes != monitorLogBytes || oldLogBytes != monitorOldLogBytes;
+    monitorLogBytes = logBytes;
+    monitorOldLogBytes = oldLogBytes;
+    monitorStorageScroll = std::min(monitorStorageScroll, monitorScrollLimit(storageDetailRows()));
+    return changed || logsChanged;
+}
+
+void switchMonitorTab(int step) {
+    if (monitorTab == MonitorTab::CPU) {
+        endCpuMonitor();
+    }
+    monitorTab = static_cast<MonitorTab>((int(monitorTab) + step + 3) % 3);
+    const uint32_t now = millis();
+    nextMonitorSample = now + 1000;
+    switch (monitorTab) {
+    case MonitorTab::CPU:
+        beginCpuMonitor();
+        break;
+    case MonitorTab::RAM:
+        sampleMonitorRam();
+        sampleMonitorRamDetails();
+        nextRamDetailsSample = now + 2000;
+        break;
+    case MonitorTab::Storage:
+        if (!monitorFlashLoaded) {
+            flashLayout = readFlashLayout();
+            monitorFlashLoaded = true;
+        }
+        sampleMonitorFlashUsage();
+        nextStorageSample = now + 3000;
+        break;
+    }
+    drawMonitorTabs();
+    drawMonitorBody();
+}
+
+void openMonitor() {
+    monitorTab = MonitorTab::CPU;
+    monitorTaskOffset = 0;
+    monitorRamScroll = 0;
+    monitorStorageScroll = 0;
+    cpuHistory = {};
+    heapHistory = {};
+    cpuSample = {};
+    monitorScrollDirection = 0;
+    beginCpuMonitor();
+    monitorRunning = true;
+    nextMonitorSample = millis() + 1000;
+    page = Page::Monitor;
+    pageFrame(nullptr);
+    drawMonitorTabs();
+    drawMonitorBody();
+}
+
+void updateMonitorScroll() {
+    auto& keyboard = M5Cardputer.Keyboard;
+    const int direction = keyboard.isKeyPressed(';') ? -1 : (keyboard.isKeyPressed('.') ? 1 : 0);
+    if (!direction) {
+        monitorScrollDirection = 0;
+        return;
+    }
+    const uint32_t now = millis();
+    const bool newPress = direction != monitorScrollDirection;
+    if (!newPress && static_cast<int32_t>(now - nextMonitorScroll) < 0) {
+        return;
+    }
+    monitorScrollDirection = direction;
+    nextMonitorScroll = now + (newPress ? 280 : 100);
+    int* offset = &monitorTaskOffset;
+    int maximum = std::max(0, int(cpuSample.taskCount) - 3);
+    int step = direction;
+    if (monitorTab == MonitorTab::RAM) {
+        offset = &monitorRamScroll;
+        maximum = monitorScrollLimit(ramDetailRows());
+        step *= MonitorLineHeight;
+    } else if (monitorTab == MonitorTab::Storage) {
+        offset = &monitorStorageScroll;
+        maximum = monitorScrollLimit(storageDetailRows());
+        step *= MonitorLineHeight;
+    }
+    const int next = std::max(0, std::min(maximum, *offset + step));
+    if (next != *offset) {
+        *offset = next;
+        drawMonitorBody();
+    }
+}
+
+void updateMonitor() {
+    const uint32_t now = millis();
+    if (static_cast<int32_t>(now - nextMonitorSample) < 0) {
+        return;
+    }
+    nextMonitorSample = now + 1000;
+    if (monitorTab == MonitorTab::CPU) {
+        collectCpuSample(cpuSample);
+        if (cpuSample.available) {
+            cpuHistory.push(cpuSample.load);
+        }
+        monitorTaskOffset = std::min(monitorTaskOffset, std::max(0, int(cpuSample.taskCount) - 3));
+        drawMonitorBody();
+    } else if (monitorTab == MonitorTab::RAM) {
+        sampleMonitorRam();
+        const bool summaryVisible = monitorRamScroll < MonitorDetailTop - MonitorBodyTop;
+        if (monitorRamScroll && static_cast<int32_t>(now - nextRamDetailsSample) >= 0) {
+            nextRamDetailsSample = now + 2000;
+            sampleMonitorRamDetails();
+            drawMonitorBody();
+        } else if (summaryVisible) {
+            drawMonitorBody();
+        }
+    } else if (static_cast<int32_t>(now - nextStorageSample) >= 0) {
+        nextStorageSample = now + 3000;
+        if (sampleMonitorFlashUsage() && monitorStorageScroll) {
+            drawMonitorBody();
+        }
+    }
+}
+
+String truncateUtf8(const String& text, size_t maxBytes) {
+    if (text.length() <= maxBytes) {
+        return text;
+    }
+    size_t end = maxBytes;
+    while (end > 0 && (static_cast<uint8_t>(text[end]) & 0xC0) == 0x80) {
+        --end;
+    }
+    return text.substring(0, end);
+}
+
+bool loadHistory() {
+    if (!takeCard()) {
+        return false;
+    }
+    bool ok = false;
+    if (mountCard()) {
+        std::vector<std::pair<String, String>> notes;
+        File directory = SD.open(Recordings);
+        if (directory && directory.isDirectory()) {
+            for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+                const String name = entry.name();
+                if (!entry.isDirectory() && name.endsWith(".txt")) {
+                    const String id = name.substring(0, name.length() - 4);
+                    if (id.length() == 16) {
+                        File file = SD.open(entry.path(), FILE_READ);
+                        String preview;
+                        if (file && file.size() < 24000) {
+                            const String content = file.readString();
+                            JsonDocument document;
+                            if (!deserializeJson(document, content) && document["a"].is<const char*>()) {
+                                preview = document["q"] | "";
+                                if (preview.isEmpty()) {
+                                    preview = document["a"] | "";
+                                }
+                            } else {
+                                preview = content;
+                            }
+                        }
+                        if (file) {
+                            file.close();
+                        }
+                        preview.replace('\n', ' ');
+                        notes.emplace_back(id, truncateUtf8(preview, 60));
+                    }
+                }
+                entry.close();
+            }
+        }
+        directory.close();
+        std::sort(notes.begin(), notes.end(),
+                  [](const std::pair<String, String>& left, const std::pair<String, String>& right) {
+                      return left.first > right.first;
+                  });
+        while (notes.size() > MaxHistoryNotes) {
+            const String id = notes.back().first;
+            SD.remove(String(Recordings) + "/" + id + ".txt");
+            SD.remove(String(Recordings) + "/" + id + ".wav");
+            SD.remove(String(Recordings) + "/" + id + ".msg");
+            SD.remove(String(Recordings) + "/" + id + ".ses");
+            notes.pop_back();
+        }
+        unmountCard();
+        historyIds.clear();
+        historyPreviews.clear();
+        for (const auto& note : notes) {
+            historyIds.push_back(note.first);
+            historyPreviews.push_back(note.second);
+        }
+        ok = true;
+    }
+    releaseCard();
+    return ok;
+}
+
+constexpr size_t HistoryVisibleRows = 5;
+
+void drawHistoryRow(size_t i, size_t first) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 40 + static_cast<int>(i - first) * 16;
+    const bool selected = i == static_cast<size_t>(historySelection);
+    invalidate(6, y - 2, display.width() - 12, 15);
+    display.fillRect(6, y - 2, display.width() - 12, 15, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 14, 3, theme.background);
+    }
+    const unsigned long number = strtoul(historyIds[i].substring(0, 8).c_str(), nullptr, 16);
+    const String label = String(number) + ". " + historyPreviews[i];
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    drawText(label.c_str(), 14, y, display.width() - 28, 1, selected ? theme.accent : theme.heading);
+    display.setFont(&fonts::Font0);
+}
+
+void drawHistoryRows() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.startWrite();
+    invalidate(6, 38, display.width() - 12, HistoryVisibleRows * 16 + 2);
+    display.fillRect(6, 38, display.width() - 12, HistoryVisibleRows * 16 + 2, theme.panel);
+    const size_t count = historyIds.size();
+    const size_t first = historySelection / HistoryVisibleRows * HistoryVisibleRows;
+    for (size_t i = first; i < std::min(count, first + HistoryVisibleRows); ++i) {
+        drawHistoryRow(i, first);
+    }
+    display.endWrite();
+}
+
+void moveHistorySelection(int delta) {
+    const size_t count = historyIds.size();
+    if (!count) {
+        return;
+    }
+    const size_t previous = historySelection;
+    const size_t previousFirst = previous / HistoryVisibleRows * HistoryVisibleRows;
+    historySelection = (historySelection + delta + count) % count;
+    const size_t first = historySelection / HistoryVisibleRows * HistoryVisibleRows;
+    if (first == previousFirst) {
+        auto& display = *drawTarget;
+        display.startWrite();
+        drawHistoryRow(previous, first);
+        drawHistoryRow(historySelection, first);
+        display.endWrite();
+    } else {
+        drawHistoryRows();
+    }
+}
+
+void showHistory() {
+    if (historyDirty || !historyLoaded) {
+        if (loadHistory()) {
+            historyLoaded = true;
+            historyDirty = false;
+        }
+    }
+    historySelection = 0;
+    pageFrame("History");
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    if (historyIds.empty()) {
+        drawText("No saved notes yet", 8, 50, display.width() - 16, 1, theme.text);
+    } else {
+        drawHistoryRows();
+    }
+    drawScreenDots();
+    Serial.println("History");
+}
+
+bool loadNoteFields(const String& id, String& transcript, String& reply, String& session) {
+    bool loaded = false;
+    if (takeCard()) {
+        if (mountCard()) {
+            File file = SD.open(String(Recordings) + "/" + id + ".txt", FILE_READ);
+            if (file && file.size() < 24000) {
+                const String content = file.readString();
+                JsonDocument document;
+                if (!deserializeJson(document, content) && document["a"].is<const char*>()) {
+                    transcript = document["q"] | "";
+                    reply = document["a"] | "";
+                    session = document["s"] | "";
+                } else {
+                    transcript = "";
+                    reply = content;
+                    session = "";
+                }
+                loaded = true;
+            }
+            if (file) {
+                file.close();
+            }
+            unmountCard();
+        }
+        releaseCard();
+    }
+    return loaded;
+}
+
+void openHistoryNote() {
+    if (historyIds.empty()) {
+        return;
+    }
+    const String id = historyIds[historySelection];
+    latestNoteId = id;
+    String transcript;
+    String reply;
+    String session;
+    if (loadNoteFields(id, transcript, reply, session)) {
+        latestTranscript = transcript;
+        latestReply = reply;
+        currentSessionId = session;
+    }
+    replyOffset = 0;
+    replyBackScreen = 1;
+    page = Page::Reply;
+    showReply();
+}
+
+void loadEvents() {
+    eventTexts.clear();
+    eventIds.clear();
+    eventRead.clear();
+    unreadEvents = 0;
+    if (!takeCard()) {
+        return;
+    }
+    if (mountCard()) {
+        File file = SD.open("/hermes/events.json", FILE_READ);
+        if (file) {
+            JsonDocument document;
+            if (!deserializeJson(document, file.readString())) {
+                JsonArrayConst arr = document.as<JsonArrayConst>();
+                for (int i = static_cast<int>(arr.size()) - 1; i >= 0; --i) {
+                    JsonObjectConst entry = arr[i];
+                    const char* text = entry["text"] | "";
+                    if (isBridgeTestNotification(text)) {
+                        continue;
+                    }
+                    eventIds.push_back(entry["id"] | uint32_t{0});
+                    eventTexts.push_back(truncateUtf8(String(text), 60));
+                    const bool read = entry["read"] | false;
+                    eventRead.push_back(read);
+                    if (!read) {
+                        ++unreadEvents;
+                    }
+                }
+            }
+            file.close();
+        }
+        unmountCard();
+    }
+    releaseCard();
+}
+
+constexpr size_t NotificationVisibleRows = 5;
+
+void drawNotificationRow(size_t i, size_t first) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 40 + static_cast<int>(i - first) * 16;
+    const bool selected = i == static_cast<size_t>(notificationSelection);
+    invalidate(6, y - 2, display.width() - 12, 15);
+    display.fillRect(6, y - 2, display.width() - 12, 15, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 14, 3, theme.background);
+    }
+    if (!eventRead[i]) {
+        display.fillCircle(11, y + 4, 2, theme.signal);
+    }
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    drawText(eventTexts[i].c_str(), 18, y, display.width() - 34, 1, selected ? theme.accent : theme.heading);
+    display.setFont(&fonts::Font0);
+}
+
+void drawNotificationRows() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.startWrite();
+    invalidate(6, 38, display.width() - 12, NotificationVisibleRows * 16 + 2);
+    display.fillRect(6, 38, display.width() - 12, NotificationVisibleRows * 16 + 2, theme.panel);
+    const size_t count = eventTexts.size();
+    const size_t first = notificationSelection / NotificationVisibleRows * NotificationVisibleRows;
+    for (size_t i = first; i < std::min(count, first + NotificationVisibleRows); ++i) {
+        drawNotificationRow(i, first);
+    }
+    display.endWrite();
+}
+
+void moveNotificationSelection(int delta) {
+    const size_t count = eventTexts.size();
+    if (!count) {
+        return;
+    }
+    const size_t previous = notificationSelection;
+    const size_t previousFirst = previous / NotificationVisibleRows * NotificationVisibleRows;
+    notificationSelection = (notificationSelection + delta + count) % count;
+    const size_t first = notificationSelection / NotificationVisibleRows * NotificationVisibleRows;
+    auto& display = *drawTarget;
+    display.startWrite();
+    if (first == previousFirst) {
+        drawNotificationRow(previous, first);
+        drawNotificationRow(notificationSelection, first);
+    } else {
+        display.endWrite();
+        drawNotificationRows();
+        return;
+    }
+    display.endWrite();
+}
+
+void openNotification() {
+    if (eventTexts.empty()) {
+        return;
+    }
+    const size_t index = notificationSelection;
+    if (takeCard()) {
+        if (mountCard()) {
+            JsonDocument document;
+            File file = SD.open("/hermes/events.json", FILE_READ);
+            if (file) {
+                deserializeJson(document, file.readString());
+                file.close();
+            }
+            JsonArray arr = document.as<JsonArray>();
+            for (JsonObject entry : arr) {
+                if ((entry["id"] | uint32_t{0}) != eventIds[index]) {
+                    continue;
+                }
+                entry["read"] = true;
+                File out = SD.open("/hermes/events.json", FILE_WRITE);
+                if (out) {
+                    serializeJson(document, out);
+                    out.close();
+                }
+                break;
+            }
+            unmountCard();
+        }
+        releaseCard();
+    }
+    if (!eventRead[index]) {
+        eventRead[index] = true;
+        --unreadEvents;
+    }
+    latestReply = eventTexts[index];
+    latestTranscript = "";
+    latestNoteId = "";
+    currentSessionId = "";
+    replyOffset = 0;
+    replyBackScreen = 2;
+    page = Page::Reply;
+    showReply();
+    drawStatusBar();
+}
+
+void showNotifications() {
+    loadEvents();
+    notificationSelection = 0;
+    pageFrame("Notifications");
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    if (eventTexts.empty()) {
+        drawText("No notifications yet", 8, 50, display.width() - 16, 1, theme.text);
+    } else {
+        drawNotificationRows();
+    }
+    drawScreenDots();
+    Serial.println("Notifications");
+}
+
+#if MUSIC_ONLY
+constexpr const char* StandaloneVersion = "1.0";
+
+// Standalone build: the home screen is only a launcher for the player.
+void showMusicHome() {
+    page = Page::MusicHome;
+    pageFrame(nullptr);
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int width = display.width();
+    const String version = String("Standalone player ") + StandaloneVersion;
+    const String token = hasYandexToken() ? "Token: set" : "Token: not set (A to enter)";
+    const String wifi = WiFi.status() == WL_CONNECTED ? "Wi-Fi: " + currentWifi : "Wi-Fi: offline";
+    display.startWrite();
+    display.drawBitmap(12, 27, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
+    drawText("Yandex Music", 48, 31, width - 56, 1.65, theme.heading);
+    drawText(version.c_str(), 48, 47, width - 56, 1, theme.text);
+    drawText(token.c_str(), 14, 66, width - 28, 1, theme.text);
+    drawText(wifi.c_str(), 14, 78, width - 28, 1, theme.text);
+    drawText("Esc   Player", 14, 94, width - 28, 1, theme.heading);
+    drawText("W     Wi-Fi networks", 14, 106, width - 28, 1, theme.heading);
+    drawText("Enter Launcher", 14, 118, width - 28, 1, theme.heading);
+    display.endWrite();
+    Serial.printf("Yandex Music standalone %s | %s\n", StandaloneVersion, wifi.c_str());
+}
+#endif
+
+void showScreen(int index) {
+#if MUSIC_ONLY
+    (void)index;
+    showMusicHome();
+    return;
+#endif
+    screenIndex = ((index % ScreenCount) + ScreenCount) % ScreenCount;
+    switch (screenIndex) {
+    case 0:
+        page = Page::Home;
+        showHome();
+        break;
+    case 1:
+        page = Page::History;
+        showHistory();
+        break;
+    case 2:
+        page = Page::Notifications;
+        showNotifications();
+        break;
+    default:
+        page = Page::Settings;
+        showSettings();
+        break;
+    }
+}
+
+
+void findBeep() {
+    if (silentMode || audioBusy()) {
+        return;
+    }
+    stopMic();
+    auto& speaker = M5Cardputer.Speaker;
+    applyVolume();
+    speaker.tone(2093, 110);
+    delay(150);
+    speaker.tone(2637, 110);
+    delay(150);
+    speaker.tone(2093, 220);
+    delay(240);
+    speaker.end();
+}
+
+void drawThemeRow(size_t i) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 40 + static_cast<int>(i) * 18;
+    const bool selected = static_cast<int>(i) == themeSelection;
+    invalidate(6, y - 2, display.width() - 12, 17);
+    display.fillRect(6, y - 2, display.width() - 12, 17, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 16, 4, theme.background);
+    }
+    display.fillRoundRect(14, y, 14, 9, 2, uiColor(FirstSwatch + i, Themes[i].accent));
+    drawText(Themes[i].name, 36, y, display.width() - 70, 1, selected ? theme.accent : theme.heading);
+    if (i == themeIndex) {
+        display.fillCircle(display.width() - 18, y + 4, 3, theme.accent);
+    }
+}
+
+void showThemes() {
+    pageFrame("Color theme");
+    for (size_t i = 0; i < ThemeCount; ++i) {
+        drawThemeRow(i);
+    }
+    Serial.println("Color theme");
+}
+
+size_t wifiListCount() {
+    return listSavedWifi ? savedWifiCount : nearbyWifi.count;
+}
+
+String wifiListName(size_t index) {
+    return listSavedWifi ? savedWifi[index] : String(nearbyWifi.entries[index].name);
+}
+
+constexpr size_t WifiVisibleRows = 5;
+
+void drawWifiRow(size_t i, size_t first) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 48 + static_cast<int>(i - first) * 14;
+    const bool selected = i == wifiSelection;
+    invalidate(6, y - 2, display.width() - 12, 13);
+    display.fillRect(6, y - 2, display.width() - 12, 13, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 12, 3, theme.background);
+    }
+    const String name = wifiListName(i);
+    drawText(name.c_str(), 14, y, display.width() - 56, 1, selected ? theme.accent : theme.heading);
+    if (name == currentWifi) {
+        drawText("ON", display.width() - 30, y, 18, 1, theme.accent);
+    }
+}
+
+void drawWifiRows() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    invalidate(6, 46, display.width() - 12, WifiVisibleRows * 14 + 2);
+    display.fillRect(6, 46, display.width() - 12, WifiVisibleRows * 14 + 2, theme.panel);
+    const size_t count = wifiListCount();
+    const size_t first = wifiSelection / WifiVisibleRows * WifiVisibleRows;
+    for (size_t i = first; i < std::min(count, first + WifiVisibleRows); ++i) {
+        drawWifiRow(i, first);
+    }
+}
+
+void moveWifiSelection(int delta) {
+    const size_t count = wifiListCount();
+    const size_t previous = wifiSelection;
+    const size_t previousFirst = previous / WifiVisibleRows * WifiVisibleRows;
+    wifiSelection = (wifiSelection + delta + count) % count;
+    const size_t first = wifiSelection / WifiVisibleRows * WifiVisibleRows;
+    if (first == previousFirst) {
+        drawWifiRow(previous, first);
+        drawWifiRow(wifiSelection, first);
+    } else {
+        drawWifiRows();
+    }
+}
+
+void showWifi() {
+    const char* title = listSavedWifi ? "Saved Wi-Fi" : "Nearby Wi-Fi";
+    pageFrame(title);
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const size_t count = wifiListCount();
+    wifiSelection = count ? std::min(wifiSelection, count - 1) : 0;
+    const bool overrideList = !pendingWifi.isEmpty();
+    const String status = overrideList ? "Connecting..." : String(wifiMessage);
+    const char* message = !status.isEmpty() ? status.c_str()
+                          : scanningWifi    ? "Scanning..."
+                          : count == 0      ? "No networks"
+                                            : "";
+    display.fillRect(8, 36, display.width() - 16, 10, theme.panel);
+    if (*message) {
+        drawText(message, 8, 36, display.width() - 16, 1, theme.accent);
+    }
+    drawWifiRows();
+    Serial.printf("%s | %s\n", title, message);
+}
+
+void openWifi() {
+    wifiBackPage = page;
+    page = Page::Wifi;
+    listSavedWifi = false;
+    wifiSelection = 0;
+    wifiMessage = "";
+    scanningWifi = true;
+    savedWifiCount = savedWifiNames(savedWifi);
+    requestWifiScan();
+    showWifi();
+}
+
+void drawWifiInput() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int capacity = std::max(3L, (display.width() - 16L) / 6L);
+    const int start = std::max(0, static_cast<int>(wifiInput.length()) - capacity);
+    invalidate(8, 62, display.width() - 16, 14);
+    display.fillRect(8, 62, display.width() - 16, 14, theme.panel);
+    String visible = wifiInput.substring(start);
+    visible += '|';
+    drawText(visible.c_str(), 8, 64, display.width() - 16, 1, theme.accent);
+}
+
+void showWifiEntry() {
+    const bool password = page == Page::Password;
+    pageFrame(password ? "Wi-Fi password" : "Network name");
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    if (password) {
+        drawText(wifiName.c_str(), 8, 42, display.width() - 16, 1, theme.text);
+    }
+    drawWifiInput();
+    Serial.println(password ? "Wi-Fi password" : "Network name");
+}
+
+void connectSelectedWifi(const String& name) {
+    if (connectSavedWifi(name)) {
+        pendingWifi = name;
+        wifiAttemptedAt = millis();
+        wifiMessage = "";
+    } else {
+        wifiMessage = "Could not start connection";
+    }
+    showWifi();
+}
+
+void storeWifi(const String& name, const String& password) {
+    page = Page::Wifi;
+    failedWifi = "";
+    if (!saveKnownNetwork(name, password)) {
+        wifiMessage = "Cannot save - check K Saved";
+        showWifi();
+        return;
+    }
+    savedWifiCount = savedWifiNames(savedWifi);
+    connectSelectedWifi(name);
+}
+
+void editWifi() {
+    const auto keys = M5Cardputer.Keyboard.keysState();
+    if (keys.enter) {
+        if (page == Page::NetworkName && !wifiInput.isEmpty()) {
+            wifiName = wifiInput;
+            wifiInput = "";
+            page = Page::Password;
+            showWifiEntry();
+            return;
+        } else if (page == Page::Password) {
+            storeWifi(wifiName, wifiInput);
+            wifiInput = "";
+            return;
+        }
+    } else if (keys.del && !wifiInput.isEmpty()) {
+        wifiInput.remove(wifiInput.length() - 1);
+    } else {
+        const unsigned limit = page == Page::Password ? 64 : 32;
+        for (char ch : keys.word) {
+            if (ch >= 32 && ch <= 126 && wifiInput.length() < limit) {
+                wifiInput += ch;
+            }
+        }
+    }
+    drawWifiInput();
+}
+
+int drawReplySegment(const String& text, int y, int& row, uint32_t color, int maxRows, bool countOnly) {
+    auto& display = *drawTarget;
+    display.setTextColor(color);
+    const int maxWidth = display.width() - 16;
+    size_t start = 0;
+    while (start < text.length() && (countOnly || y + 13 < display.height() - 6) && row < maxRows) {
+        size_t end = start;
+        size_t lastSpace = start;
+        while (end < text.length() && text[end] != '\n') {
+            size_t next = end + 1;
+            while (next < text.length() && (static_cast<uint8_t>(text[next]) & 0xC0) == 0x80) {
+                ++next;
+            }
+            if (end > start && display.textWidth(text.substring(start, next)) > maxWidth) {
+                if (lastSpace > start) {
+                    end = lastSpace;
+                }
+                break;
+            }
+            if (text[end] == ' ') {
+                lastSpace = end;
+            }
+            end = next;
+        }
+        if (countOnly) {
+            ++row;
+        } else if (row++ >= replyOffset) {
+            display.drawString(text.substring(start, end), 8, y);
+            y += 14;
+        }
+        start = end;
+        while (start < text.length() && (text[start] == ' ' || text[start] == '\n')) {
+            ++start;
+        }
+    }
+    return y;
+}
+
+String sanitizeEmoji(const String& text) {
+    String out;
+    out.reserve(text.length());
+    size_t i = 0;
+    while (i < text.length()) {
+        const uint8_t b0 = static_cast<uint8_t>(text[i]);
+        uint32_t cp = b0;
+        size_t len = 1;
+        if (b0 >= 0xF0) { cp = b0 & 0x07; len = 4; }
+        else if (b0 >= 0xE0) { cp = b0 & 0x0F; len = 3; }
+        else if (b0 >= 0xC0) { cp = b0 & 0x1F; len = 2; }
+        for (size_t k = 1; k < len && i + k < text.length(); ++k) {
+            cp = (cp << 6) | (static_cast<uint8_t>(text[i + k]) & 0x3F);
+        }
+        const char* repl = nullptr;
+        switch (cp) {
+            case 0x1F60A: case 0x1F642: case 0x1F600: case 0x1F603: case 0x1F604: repl = ":)"; break;
+            case 0x1F602: case 0x1F923: repl = ":D"; break;
+            case 0x1F609: repl = ";)"; break;
+            case 0x1F60D: case 0x1F970: case 0x2764: repl = "<3"; break;
+            case 0x1F60E: repl = "8)"; break;
+            case 0x1F914: repl = ":?"; break;
+            case 0x1F605: repl = ":')"; break;
+            case 0x1F62D: repl = ":''("; break;
+            case 0x1F622: case 0x1F641: case 0x2639: repl = ":("; break;
+            case 0x1F621: case 0x1F620: repl = ">:("; break;
+            case 0x1F44D: repl = "(y)"; break;
+            case 0x1F44E: repl = "(n)"; break;
+            case 0x1F44C: repl = "(ok)"; break;
+            case 0x1F64F: repl = "(pray)"; break;
+            case 0x1F389: case 0x1F38A: repl = "(!)"; break;
+            case 0x2705: case 0x2714: repl = "(v)"; break;
+            case 0x274C: case 0x2716: repl = "(x)"; break;
+            case 0x2B50: case 0x2728: repl = "(*)"; break;
+            case 0x1F525: repl = "(fire)"; break;
+            case 0x1F4A1: repl = "(idea)"; break;
+            case 0x26A0: case 0x2757: repl = "!"; break;
+            case 0x2753: repl = "?"; break;
+            case 0x1F680: repl = "(rocket)"; break;
+            default: break;
+        }
+        if (repl) {
+            out += repl;
+        } else if (cp >= 0x1F000 || (cp >= 0x2600 && cp <= 0x27BF) || (cp >= 0x2B00 && cp <= 0x2BFF)
+                   || (cp >= 0x2190 && cp <= 0x21FF) || cp == 0xFE0F || cp == 0x200D || cp == 0x20E3) {
+            // неизвестный эмодзи или модификатор — пропускаем, чтобы не было квадратов
+        } else {
+            out += text.substring(i, i + len);
+        }
+        i += len;
+    }
+    return out;
+}
+
+int replyTotalLines() {
+    auto& display = *drawTarget;
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    int row = 0;
+    const String transcript = sanitizeEmoji(latestTranscript);
+    const String reply = sanitizeEmoji(latestReply);
+    if (!transcript.isEmpty()) {
+        drawReplySegment("Вы: " + transcript, 38, row, 0, 1000000, true);
+    }
+    drawReplySegment(reply, 38, row, 0, 1000000, true);
+    display.setFont(&fonts::Font0);
+    return row;
+}
+
+int replyMaxOffset() {
+    const int total = replyTotalLines();
+    const int visible = (drawTarget->height() - 6 - 13 - 38) / 14 + 1;
+    return std::max(0, total - visible + 1);
+}
+
+void drawReplyBody(int yStart) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    int row = 0;
+    int y = yStart;
+    const String transcript = sanitizeEmoji(latestTranscript);
+    const String reply = sanitizeEmoji(latestReply);
+    if (!transcript.isEmpty()) {
+        y = drawReplySegment("Вы: " + transcript, y, row, theme.text);
+        y += 4;
+    }
+    drawReplySegment(reply, y, row, theme.heading);
+    display.setFont(&fonts::Font0);
+}
+
+void drawReplyText() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    invalidate(8, 36, display.width() - 16, display.height() - 42);
+    display.fillRect(8, 36, display.width() - 16, display.height() - 42, theme.panel);
+    if (latestReply.isEmpty() && latestTranscript.isEmpty()) {
+        if (awaitingReply) {
+            display.setFont(&fonts::efontJA_12);
+            display.setTextSize(1);
+            display.setTextColor(theme.text);
+            const char* status = convStage == 0 ? "Распознаю речь" : "Думаю";
+            display.drawString(status, (display.width() - display.textWidth(status)) / 2, 66);
+            display.setFont(&fonts::Font0);
+        } else {
+            drawText("No replies yet", 8, 48, display.width() - 16, 1, theme.text);
+        }
+        return;
+    }
+    drawReplyBody(38);
+}
+
+void showReply() {
+    pageFrame("Hermes");
+    drawReplyText();
+    Serial.println("Hermes reply");
+}
+
+bool loadSavedReply() {
+    if (!takeCard()) {
+        return false;
+    }
+    String newestId;
+    if (mountCard()) {
+        File directory = SD.open(Recordings);
+        if (directory && directory.isDirectory()) {
+            for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+                if (!entry.isDirectory()) {
+                    const String path = entry.path();
+                    if (path.endsWith(".txt")) {
+                        const int slash = path.lastIndexOf('/');
+                        const String name = slash >= 0 ? path.substring(slash + 1) : path;
+                        if (name.length() == 20) {
+                            const String id = name.substring(0, 16);
+                            if (id > newestId) {
+                                newestId = id;
+                            }
+                        }
+                    }
+                }
+                entry.close();
+            }
+        }
+        directory.close();
+        unmountCard();
+    }
+    releaseCard();
+    if (newestId.isEmpty()) {
+        return false;
+    }
+    String transcript;
+    String reply;
+    String session;
+    if (!loadNoteFields(newestId, transcript, reply, session)) {
+        return false;
+    }
+    latestTranscript = transcript;
+    latestReply = reply;
+    latestNoteId = newestId;
+    currentSessionId = session;
+    return !latestReply.isEmpty();
+}
+
+
+void queueTextNote(const String& text) {
+    const bool continueSession = textFollowUp && !currentSessionId.isEmpty();
+    textFollowUp = false;
+    if (!continueSession) {
+        currentSessionId = newSessionId();
+    }
+    if (!takeCard()) {
+        return;
+    }
+    bool saved = false;
+    if (mountCard()) {
+        if (!SD.exists(Recordings)) {
+            SD.mkdir(Recordings);
+        }
+        const uint32_t sequence = preferences.getUInt("sequence", 0) + 1;
+        preferences.putUInt("sequence", sequence);
+        char path[48];
+        snprintf(path, sizeof(path), "%s/%08lx%08lx.msg", Recordings,
+                 static_cast<unsigned long>(sequence), static_cast<unsigned long>(esp_random()));
+        File file = SD.open(path, FILE_WRITE);
+        if (file) {
+            saved = file.print(text) == text.length();
+            file.close();
+            writeSessionFile(String(path));
+        }
+        unmountCard();
+    }
+    releaseCard();
+    if (saved) {
+        wakeNetwork();
+    }
+}
+
+void drawMessageInput() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    invalidate(8, 44, display.width() - 16, 40);
+    display.fillRect(8, 44, display.width() - 16, 40, theme.panel);
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    const size_t capacity = 28;
+    size_t start = messageInput.length() > capacity ? messageInput.length() - capacity : 0;
+    while (start < messageInput.length() && (static_cast<uint8_t>(messageInput[start]) & 0xC0) == 0x80) {
+        ++start;
+    }
+    const String visible = messageInput.substring(start) + "|";
+    drawText(visible.c_str(), 12, 56, display.width() - 24, 1, theme.accent);
+    display.setFont(&fonts::Font0);
+}
+
+void showTextInput() {
+    pageFrame("Message");
+    drawMessageInput();
+    Serial.println("Message");
+}
+
+void editMessage() {
+    const auto keys = M5Cardputer.Keyboard.keysState();
+    if (keys.enter) {
+        if (!messageInput.isEmpty()) {
+            queueTextNote(messageInput);
+            messageInput = "";
+            homeNotice = "Message queued";
+            showScreen(0);
+        }
+        return;
+    }
+    if (keys.del) {
+        size_t end = messageInput.length();
+        if (end > 0) {
+            --end;
+            while (end > 0 && (static_cast<uint8_t>(messageInput[end]) & 0xC0) == 0x80) {
+                --end;
+            }
+            messageInput.remove(end);
+        }
+    } else {
+        for (char ch : keys.word) {
+            if (ch >= 32 && ch <= 126 && messageInput.length() < 200) {
+                messageInput += ch;
+            }
+        }
+    }
+    drawMessageInput();
+}
+
+void drawPhraseRow(int i) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 40 + i * 18;
+    const bool selected = i == phraseSelection;
+    invalidate(6, y - 2, display.width() - 12, 17);
+    display.fillRect(6, y - 2, display.width() - 12, 17, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 16, 4, theme.background);
+    }
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    drawText(QuickPhrases[i], 14, y, display.width() - 28, 1, selected ? theme.accent : theme.heading);
+    display.setFont(&fonts::Font0);
+}
+
+void showPhrases() {
+    phraseSelection = 0;
+    pageFrame("Quick phrases");
+    for (int i = 0; i < QuickPhraseCount; ++i) {
+        drawPhraseRow(i);
+    }
+    Serial.println("Quick phrases");
+}
+
+void movePhraseSelection(int delta) {
+    const int previous = phraseSelection;
+    phraseSelection = (phraseSelection + delta + QuickPhraseCount) % QuickPhraseCount;
+    auto& display = *drawTarget;
+    display.startWrite();
+    drawPhraseRow(previous);
+    drawPhraseRow(phraseSelection);
+    display.endWrite();
+}
+
+constexpr const char* HelpLines[] = {
+    "SPACE зажать - запись голоса",
+    "SPACE 2 раза - ввод текста",
+    "T - набрать сообщение",
+    "P - быстрые фразы",
+    "B - писк (найти устройство)",
+    "W - настройки Wi-Fi",
+    ", / - листать экраны",
+    ". (вниз) - ответ Гермеса",
+    "; (вверх) - быстрые настройки",
+    "ENTER - открыть ответ",
+    "V - озвучить ответ",
+    "T в ответе - продолжить диалог",
+    "3x SPACE - голосовой режим",
+    "В голосе: ; громче . тише",
+    "Ctrl + вверх/вниз - яркость",
+    "Opt + вверх/вниз - громкость",
+    "Esc - назад / шторка (главная)",
+};
+constexpr int HelpLineCount = sizeof(HelpLines) / sizeof(HelpLines[0]);
+constexpr size_t HelpVisibleRows = 5;
+int helpSelection = 0;
+
+void drawHelpRow(size_t i, size_t first) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 40 + static_cast<int>(i - first) * 16;
+    const bool selected = i == static_cast<size_t>(helpSelection);
+    invalidate(6, y - 2, display.width() - 12, 15);
+    display.fillRect(6, y - 2, display.width() - 12, 15, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 14, 3, theme.background);
+    }
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    drawText(HelpLines[i], 14, y, display.width() - 28, 1, selected ? theme.accent : theme.heading);
+    display.setFont(&fonts::Font0);
+}
+
+void drawHelpRows() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.startWrite();
+    invalidate(6, 38, display.width() - 12, HelpVisibleRows * 16 + 2);
+    display.fillRect(6, 38, display.width() - 12, HelpVisibleRows * 16 + 2, theme.panel);
+    const size_t count = HelpLineCount;
+    const size_t first = helpSelection / HelpVisibleRows * HelpVisibleRows;
+    for (size_t i = first; i < std::min(count, first + HelpVisibleRows); ++i) {
+        drawHelpRow(i, first);
+    }
+    display.endWrite();
+}
+
+void moveHelpSelection(int delta) {
+    const size_t previous = helpSelection;
+    const size_t previousFirst = previous / HelpVisibleRows * HelpVisibleRows;
+    helpSelection = (helpSelection + delta + HelpLineCount) % HelpLineCount;
+    const size_t first = helpSelection / HelpVisibleRows * HelpVisibleRows;
+    auto& display = *drawTarget;
+    display.startWrite();
+    if (first == previousFirst) {
+        drawHelpRow(previous, first);
+        drawHelpRow(helpSelection, first);
+    } else {
+        display.endWrite();
+        drawHelpRows();
+        return;
+    }
+    display.endWrite();
+}
+
+void showHelp() {
+    helpSelection = 0;
+    pageFrame("Shortcuts");
+    drawHelpRows();
+    Serial.println("Help");
+}
+
+constexpr const char* ShadeLabels[] = {"Brightness", "Volume", "Wi-Fi", "Silent", "Theme", "Sleep"};
+constexpr int ShadeItems = 6;
+
+void applyBrightness() {
+    M5Cardputer.Display.setBrightness(static_cast<uint8_t>(brightnessPct * 255 / 100));
+}
+
+void applyVolume() {
+    M5Cardputer.Speaker.setVolume(static_cast<uint8_t>(volumeLevel * 255 / 10));
+}
+
+void setVolumeLevel(int level) {
+    level = std::max(0, std::min(10, level));
+    if (level == volumeLevel) {
+        return;
+    }
+    volumeLevel = level;
+    applyVolume();
+    volumeChangedAt = millis();
+    volumeDirty = true;
+}
+
+String musicTime(uint32_t ms) {
+    const unsigned long seconds = ms / 1000;
+    char label[16];
+    snprintf(label, sizeof(label), "%lu:%02lu", seconds / 60, seconds % 60);
+    return String(label);
+}
+
+String musicBytes(uint32_t bytes) {
+    if (bytes < 1000000) {
+        return String((bytes + 500) / 1000) + " KB";
+    }
+    return String(bytes / 1000000.0, 1) + " MB";
+}
+
+void drawCachedIcon(int x, int y, uint32_t color) {
+    auto& display = *drawTarget;
+    display.fillCircle(x + 5, y + 5, 5, color);
+    const uint32_t ink = themeColors().panel;
+    display.drawLine(x + 2, y + 5, x + 4, y + 7, ink);
+    display.drawLine(x + 4, y + 7, x + 8, y + 3, ink);
+}
+
+void drawMusicLabel(const String& title, int y, int width, float maxSize, uint32_t color) {
+    auto& display = *drawTarget;
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    const int measure = std::max(1, int(display.textWidth(title)));
+    display.setTextSize(std::max(1.0f, std::min(maxSize, float(width) / measure)));
+    String label = title;
+    if (display.textWidth(label) > width) {
+        do {
+            size_t end = label.length() - 1;
+            while (end && (uint8_t(label[end]) & 0xC0) == 0x80) {
+                --end;
+            }
+            label.remove(end);
+        } while (!label.isEmpty() && display.textWidth(label + "...") > width);
+        label += "...";
+    }
+    display.setTextColor(color);
+    display.drawString(label, 14, y);
+    display.setFont(&fonts::Font0);
+    display.setTextSize(1);
+}
+
+void drawMusicProgress() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int right = display.width() - 34;
+    const int barWidth = right - 14;
+    const uint32_t duration = musicProgressVisible ? musicDurationMs() : 0;
+    const uint32_t elapsed = musicProgressVisible ? musicElapsedMs() : 0;
+    display.fillRect(13, 88, right - 12, 16, theme.panel);
+    display.fillRoundRect(14, 89, barWidth, 4, 2, theme.text);
+    if (duration) {
+        const int played = uint64_t(std::min(elapsed, duration)) * barWidth / duration;
+        if (played) {
+            display.fillRoundRect(14, 89, played, 4, 2, theme.accent);
+        }
+    }
+    const String position = musicTime(elapsed);
+    const String total = duration ? musicTime(duration) : "--:--";
+    drawText(position.c_str(), 14, 95, 42, 1, theme.text);
+    drawText(total.c_str(), right - total.length() * 6, 95, 38, 1, theme.text);
+    String skipped;
+    if (!*musicNotice && musicSkipped) {
+        skipped = String("Skipped ") + musicSkipped + (musicSkipped == 1 ? " track" : " tracks");
+    }
+    drawText(*musicNotice ? musicNotice : skipped.c_str(), 50, 95, right - 89, 1, theme.accent);
+    invalidate(13, 88, right - 12, 16);
+}
+
+void drawMusicTransfer() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int right = display.width() - 17;
+    const int left = right - 63;
+    display.fillRect(left, 105, right - left, 22, theme.panel);
+    if (*musicError) {
+        invalidate(left, 105, right - left, 22);
+        return;
+    }
+    const uint32_t cached = cachedMusicBytes(currentTrack.id);
+    const auto transfer = musicProgressVisible ? musicTransfer() : MusicTransfer{};
+    const bool complete = cached && (offlineMode || !musicRequested
+        || (transfer.bytes == cached && transfer.total == cached));
+    String size;
+    String status;
+    if (complete) {
+        size = musicBytes(cached);
+    } else if (!offlineMode && (transfer.bytes || transfer.total)) {
+        size = musicBytes(transfer.bytes);
+        if (transfer.total) {
+            size = String(transfer.bytes / 1000000.0, 1) + "/" + musicBytes(transfer.total);
+            if (transfer.total < 1000000) {
+                size = String(transfer.bytes / 1000) + "/" + musicBytes(transfer.total);
+            }
+            status = String(uint64_t(transfer.bytes) * 100 / transfer.total) + "%";
+        }
+        if (transfer.cacheFailed) {
+            status += " SD!";
+        }
+    }
+    if (currentTrack.bitrate) {
+        if (!status.isEmpty()) {
+            status += " ";
+        }
+        status += String(currentTrack.bitrate) + "k";
+    }
+
+    display.setFont(&fonts::TomThumb);
+    display.setTextSize(1);
+    display.setTextColor(theme.text);
+    const int sizeWidth = display.textWidth(size);
+    if (cached) {
+        drawCachedIcon(right - sizeWidth - 13, 105, theme.accent);
+    }
+    display.drawString(size, right - sizeWidth, 108);
+    display.drawString(status, right - display.textWidth(status), 118);
+    display.setFont(&fonts::Font0);
+    invalidate(left, 105, right - left, 22);
+}
+
+void drawMusicTransport() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int center = (display.width() - 22) / 2;
+    const int y = *musicError ? 111 : 116;
+    const int left = center - 42;
+    const int right = center + 42;
+    display.fillTriangle(left - 4, y, left + 5, y - 5, left + 5, y + 5, theme.accent);
+    display.drawFastVLine(left - 7, y - 5, 11, theme.accent);
+    display.fillTriangle(right + 4, y, right - 5, y - 5, right - 5, y + 5, theme.accent);
+    display.drawFastVLine(right + 7, y - 5, 11, theme.accent);
+    display.fillCircle(center, y, 10, theme.accent);
+    if (musicRequested && !musicPaused) {
+        display.fillRect(center - 4, y - 5, 3, 11, theme.background);
+        display.fillRect(center + 2, y - 5, 3, 11, theme.background);
+    } else {
+        display.fillTriangle(center - 3, y - 5, center - 3, y + 5, center + 5, y, theme.background);
+    }
+}
+
+void drawMusicReaction() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const auto reaction = currentTrack.reaction;
+    const bool enabled = !currentTrack.id.isEmpty() && pendingReactionTrack.isEmpty()
+        && reaction != TrackReaction::Unknown;
+    const uint32_t color = !enabled ? theme.text
+        : (reaction == TrackReaction::Dislike ? theme.signal : theme.accent);
+    constexpr uint16_t Outline[] = {0x18C, 0x252, 0x421, 0x401, 0x202, 0x104, 0x088, 0x050, 0x020};
+    constexpr uint16_t Filled[] = {0x18C, 0x3DE, 0x7FF, 0x7FF, 0x3FE, 0x1FC, 0x0F8, 0x070, 0x020};
+    const auto& mask = reaction == TrackReaction::Like ? Filled : Outline;
+    const int y = *musicError ? 107 : 112;
+    for (size_t row = 0; row < 9; ++row) {
+        for (int x = 0; x < 11; ++x) {
+            if (mask[row] & (1 << x)) {
+                display.drawPixel(15 + x, y + row, color);
+            }
+        }
+    }
+    if (reaction == TrackReaction::Dislike) {
+        display.drawLine(14, y + 9, 26, y - 1, theme.panel);
+        display.drawLine(14, y + 10, 26, y, color);
+    }
+    drawText("R", 30, y + 1, 8, 1, color);
+}
+
+void drawMusicVolume() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int x = display.width() - 12;
+    display.fillRect(x - 3, 52, 7, 70, theme.panel);
+    drawLevelDots(x, 118, 0, -7, volumeLevel, theme.accent);
+    invalidate(x - 3, 52, 7, 70);
+}
+
+void showMusic() {
+    if (page != Page::Music) {
+        return;
+    }
+    const auto& theme = themeColors();
+    auto& display = *drawTarget;
+    const int width = display.width();
+    const bool listView = musicView == MusicView::Library || musicView == MusicView::SearchResults
+        || musicView == MusicView::OfflineList;
+    const char* visibleError = listView ? browseError : musicError;
+    pageFrame(nullptr);
+    display.startWrite();
+    display.drawBitmap(12, 19, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
+    const int qualityX = width - 35;
+    const int likesX = qualityX - 28;
+    const int searchX = likesX - 28;
+    const int settingsX = searchX - 28;
+    const int cachedX = settingsX - 28;
+    drawText("W", 52, 25, 9, 1, waveMode ? theme.heading : theme.accent);
+    display.drawLine(64, 30, 68, 26, theme.accent);
+    display.drawLine(68, 26, 72, 30, theme.accent);
+    display.drawLine(72, 30, 76, 26, theme.accent);
+    drawText("C", cachedX, 25, 7, 1, theme.accent);
+    display.drawFastVLine(cachedX + 14, 23, 6, theme.accent);
+    display.drawLine(cachedX + 11, 26, cachedX + 14, 29, theme.accent);
+    display.drawLine(cachedX + 14, 29, cachedX + 17, 26, theme.accent);
+    display.drawFastHLine(cachedX + 10, 32, 9, theme.accent);
+    drawText("S", settingsX, 25, 7, 1, theme.accent);
+    for (int i = 0; i < 3; ++i) {
+        display.drawFastHLine(settingsX + 10, 24 + i * 4, 11, theme.accent);
+        display.drawFastVLine(settingsX + 12 + (i % 2) * 5, 23 + i * 4, 3, theme.accent);
+    }
+    drawText("F", searchX, 25, 7, 1, theme.accent);
+    display.drawCircle(searchX + 14, 26, 3, theme.accent);
+    display.drawLine(searchX + 16, 28, searchX + 20, 32, theme.accent);
+    drawText("L", likesX, 25, 7, 1, theme.accent);
+    const int heart = likesX + 15;
+    display.fillCircle(heart - 3, 26, 3, theme.signal);
+    display.fillCircle(heart + 3, 26, 3, theme.signal);
+    display.fillTriangle(heart - 6, 27, heart + 6, 27, heart, 33, theme.signal);
+    drawText("Q", qualityX, 25, 7, 1, theme.accent);
+    for (int i = 0; i < 3; ++i) {
+        const int height = 4 + i * 3;
+        display.fillRect(qualityX + 10 + i * 4, 33 - height, 3, height,
+                         i <= musicQuality ? theme.accent : theme.text);
+    }
+    if (musicView == MusicView::TokenInput) {
+        drawText("Yandex Music token", 14, 49, width - 28, 1, theme.text);
+        display.fillRoundRect(11, 64, width - 22, 27, 5, theme.background);
+        String masked;
+        for (size_t i = 0; i < std::min<size_t>(yandexTokenInput.length(), 28); ++i) {
+            masked += '*';
+        }
+        masked += '|';
+        drawText(masked.c_str(), 17, 73, width - 34, 1, theme.heading);
+        drawText(*musicError ? musicError : "Enter: save, Tab: log out", 14, 113, width - 28, 1, theme.accent);
+    } else if (musicView == MusicView::CacheSettings) {
+        shownCacheUsedMB = musicCacheUsedMB();
+        const String limit = musicCacheUnits ? String(musicCacheUnits / 2)
+            + (musicCacheUnits % 2 ? ".5 GB" : " GB") : String("Off");
+        drawText("Settings", 14, 49, width - 28, 1, theme.text);
+        for (int row = 0; row < 2; ++row) {
+            const int y = 65 + row * 21;
+            if (musicSettingsSelection == row) {
+                display.fillRoundRect(10, y - 4, width - 20, 19, 4, theme.background);
+                display.fillRect(10, y, 2, 11, theme.accent);
+            }
+            if (row == 0) {
+                drawText("Cache size", 16, y, 92, 1, theme.heading);
+                const String choice = "< " + limit + " >";
+                drawText(choice.c_str(), width - 78, y, 65, 1, theme.accent);
+            } else {
+                drawText("Equalizer", 16, y, 92, 1, theme.heading);
+                bool flat = true;
+                for (int8_t gain : musicEq) {
+                    flat = flat && gain == 0;
+                }
+                drawText(flat ? "Flat" : "Custom", width - 66, y, 56, 1, theme.accent);
+            }
+        }
+        if (cacheClearArmed) {
+            drawText("Enter again to delete cache", 14, 113, width - 28, 1, theme.accent);
+        } else if (musicSettingsSelection == 0) {
+            drawText("Arrows: size, Enter: clear cache", 14, 113, width - 28, 1, theme.text);
+        } else {
+            drawText("Enter: open equalizer", 14, 113, width - 28, 1, theme.accent);
+        }
+    } else if (musicView == MusicView::Equalizer) {
+        drawText("Equalizer", 12, 47, width - 24, 1, theme.heading);
+        const String gain = musicEq[musicEqSelection] > 0
+            ? String("+") + musicEq[musicEqSelection] + " dB"
+            : String(musicEq[musicEqSelection]) + " dB";
+        drawText(gain.c_str(), width - 74, 47, 62, 1, theme.accent);
+        constexpr int BarBase = 83;
+        constexpr int BarMax = 18;
+        for (int i = 0; i < 6; ++i) {
+            const int x = 15 + i * 36;
+            const int h = abs(musicEq[i]) * BarMax / 12;
+            display.drawFastVLine(x + 11, BarBase - BarMax - 2, BarMax * 2 + 4,
+                                  i == musicEqSelection ? theme.accent : theme.text);
+            display.fillRect(x + 3, BarBase, 17, 1, theme.text);
+            if (musicEq[i] >= 0) {
+                display.fillRect(x + 3, BarBase - h, 17, h, i == musicEqSelection ? theme.accent : theme.heading);
+            } else {
+                display.fillRect(x + 3, BarBase + 1, 17, h, i == musicEqSelection ? theme.accent : theme.heading);
+            }
+            const char* labels[] = {"63", "160", "400", "1k", "2.5k", "6k"};
+            drawText(labels[i], x - 1, 110, 30, 1,
+                     i == musicEqSelection ? theme.accent : theme.text);
+        }
+        drawText("Arrows: band   ;/. gain   R: flat", 12, 122, width - 24, 1, theme.text);
+    } else if (musicView == MusicView::SearchInput) {
+        drawText("Find a title or artist", 12, 49, width - 24, 1, theme.text);
+        display.fillRoundRect(11, 64, width - 22, 27, 5, theme.background);
+        size_t begin = musicQuery.length() > 30 ? musicQuery.length() - 30 : 0;
+        while (begin < musicQuery.length() && (uint8_t(musicQuery[begin]) & 0xC0) == 0x80) {
+            ++begin;
+        }
+        const String line = musicQuery.substring(begin) + "|";
+        drawText(line.c_str(), 17, 73, width - 34, 1, theme.heading);
+        drawText(russianMusicSearch ? "Tab: RU" : "Tab: EN",
+                 12, 114, width - 24, 1, theme.accent);
+    } else if (musicView != MusicView::Player) {
+        constexpr int VisibleRows = 4;
+        const int first = std::max(0, musicSelection - VisibleRows + 1);
+        const int count = static_cast<int>(musicList.items.size());
+        const char* listTitle = musicView == MusicView::OfflineList ? "Offline tracks"
+            : (musicView == MusicView::Library ? "Liked tracks" : "Search results");
+        drawText(listTitle,
+                 51, 39, width - 123, 1, theme.text);
+        for (int i = first; i < std::min(first + VisibleRows, count); ++i) {
+            const int y = 54 + (i - first) * 15;
+            const auto& item = musicList.items[i];
+            if (i == musicSelection) {
+                display.fillRoundRect(10, y - 2, width - 20, 14, 3, theme.background);
+                display.fillRect(10, y, 2, 9, theme.accent);
+            }
+            String label = item.artist.isEmpty() ? item.title : item.title + " / " + item.artist;
+            if (!item.playable && item.title != "Unavailable track") {
+                label = String("- ") + label;
+            }
+            const bool cached = item.playable && cachedMusicBytes(item.id) > 0;
+            if (cached) {
+                drawCachedIcon(width - 24, y - 1, theme.accent);
+            }
+            drawText(label.c_str(), 17, y, width - (cached ? 45 : 32), 1,
+                     !item.playable ? theme.text : (i == musicSelection ? theme.accent : theme.heading));
+        }
+        if (!count) {
+            drawText(browseNotice, 12, 70, width - 24, 1, theme.accent);
+        }
+        if (!*visibleError && musicView != MusicView::SearchResults && musicList.pageSize > 0 && musicList.total > 0) {
+            const String pages = String(musicList.offset / musicList.pageSize + 1) + "/"
+                + ((musicList.total + musicList.pageSize - 1) / musicList.pageSize);
+            drawText(musicBrowsing ? browseNotice : "; . Scroll   , / Page", 13, 120, width - 79, 1, theme.text);
+            drawText(pages.c_str(), width - 63, 120, 51, 1, theme.accent);
+        }
+    } else {
+        if (waveMode) {
+            drawText("Моя волна", 52, 36, width - 113, 1, theme.heading);
+        } else if (offlineMode) {
+            drawText("Offline", 52, 39, width - 123, 1, theme.text);
+        }
+        drawMusicLabel(currentTrack.title, 51, width - 47, 1.65f, theme.heading);
+        drawMusicLabel(currentTrack.artist, 72, width - 47, 1.2f, theme.text);
+        drawMusicProgress();
+        drawMusicTransport();
+        drawMusicReaction();
+        drawMusicTransfer();
+        drawMusicVolume();
+    }
+    if (*visibleError && musicView != MusicView::CacheSettings && musicView != MusicView::SearchInput
+        && musicView != MusicView::TokenInput && musicView != MusicView::Equalizer) {
+        display.fillRoundRect(8, 118, width - 16, 12, 2, theme.background);
+        display.fillRect(8, 119, 2, 9, theme.signal);
+        drawText(visibleError, 13, 120, width - 24, 1, theme.heading);
+    }
+    display.endWrite();
+}
+
+bool canUseMusic() {
+    if (!hasYandexToken()) {
+        musicView = MusicView::TokenInput;
+        yandexTokenInput = "";
+        return false;
+    }
+    if (currentWifi.isEmpty()) {
+        musicError = "Connect to Wi-Fi";
+        return false;
+    }
+    return true;
+}
+
+void startMusic(int index, uint32_t resumeMs = 0, const String& selectedId = String(), bool skipping = false,
+                WaveAction waveAction = WaveAction::Resume, uint32_t playedMs = 0) {
+    resumeMusicAfterRecording = false;
+    musicResumeNoteId = "";
+    musicError = "";
+    if (!skipping) {
+        musicSkipped = 0;
+    }
+    if (offlineMode || canUseMusic()) {
+        if (silentMode || volumeLevel == 0) {
+            musicNotice = silentMode ? "Silent mode is on" : "Volume is 0";
+        } else if (audioBusy()) {
+            musicNotice = "Audio is busy";
+        } else {
+            stopMic();
+            applyVolume();
+            musicCursor = index;
+            String id = selectedId;
+            if (id.isEmpty() && !waveMode && !offlineMode && !musicQueue.empty()
+                && index >= 0 && size_t(index) < musicQueue.size()) {
+                id = musicQueue[index].id;
+            }
+            if (!waveMode && (id.isEmpty() || id != currentTrack.id)) {
+                trackRemovedFromLikes = false;
+            }
+            const auto wave = waveMode ? (waveNeedsStart ? WaveAction::Start : waveAction) : WaveAction::Off;
+            musicRequested = offlineMode ? requestOfflineMusic(index, resumeMs, id)
+                : requestMusicTrack(index, id, musicQuality, resumeMs, wave, playedMs);
+            if (musicRequested && wave == WaveAction::Start) {
+                waveNeedsStart = false;
+            }
+            musicProgressVisible = true;
+            musicPaused = false;
+            musicResumeMs = resumeMs;
+            shownMusicState = ReplyAudioState::Loading;
+            musicNotice = "Loading...";
+        }
+    }
+    showMusic();
+}
+
+void switchMusicTrack(int next, uint32_t resume = 0, const String& id = String(),
+                      WaveAction wave = WaveAction::Resume, uint32_t playedMs = 0) {
+    if (musicRequested && audioBusy()) {
+        queuedTrack = next;
+        queuedMusicId = id;
+        queuedMusicResumeMs = resume;
+        queuedWave = wave;
+        queuedWavePlayedMs = playedMs;
+        cancelReplyAudio();
+        musicNotice = "Switching...";
+        showMusic();
+    } else {
+        startMusic(next, resume, id, false, wave, playedMs);
+    }
+}
+
+void toggleMyWave() {
+    if (!waveMode && !canUseMusic()) {
+        showMusic();
+        return;
+    }
+    clearMusicBrowse();
+    waveMode = !waveMode;
+    waveNeedsStart = waveMode;
+    offlineMode = false;
+    musicQueue.clear();
+    currentTrack = {};
+    musicCursor = 0;
+    musicResumeMs = 0;
+    musicPaused = false;
+    musicProgressVisible = false;
+    musicError = "";
+    musicNotice = "";
+    musicView = MusicView::Player;
+    trackRemovedFromLikes = false;
+    if (waveMode) {
+        switchMusicTrack(0);
+    } else {
+        if (musicRequested) {
+            cancelReplyAudio();
+        }
+        musicRequested = false;
+        queuedTrack = -1;
+        showMusic();
+    }
+}
+
+int musicTrackCount() {
+    return offlineMode || musicQueue.empty() ? currentTrack.count : static_cast<int>(musicQueue.size());
+}
+
+void changeTrack(int step) {
+    musicPaused = false;
+    musicResumeMs = 0;
+    if (waveMode) {
+        switchMusicTrack(0, 0, String(), step > 0 ? WaveAction::Skip : WaveAction::Resume, musicElapsedMs());
+        return;
+    }
+    const int count = musicTrackCount();
+    const int from = queuedTrack >= 0 ? queuedTrack : musicCursor;
+    const int delta = queuedTrack < 0 && trackRemovedFromLikes && step > 0 ? 0 : step;
+    const int next = count > 0 ? ((from + delta) % count + count) % count
+                               : std::max(0, from + delta);
+    switchMusicTrack(next);
+}
+
+void changeMusicQuality() {
+    musicQuality = (musicQuality + 1) % 3;
+    preferences.putUChar("musicQuality", musicQuality);
+    const bool sameVersion = queuedTrack < 0 && replyAudioState() == ReplyAudioState::Playing
+        && currentTrack.bitrate && currentTrack.bitrate == currentTrack.availableBitrates[musicQuality];
+    if (!sameVersion && !offlineMode && musicView == MusicView::Player && musicRequested && audioBusy() && !musicPaused) {
+        if (queuedTrack < 0) {
+            queuedTrack = musicCursor;
+            queuedMusicId = currentTrack.id;
+            queuedMusicResumeMs = musicElapsedMs();
+            queuedWave = WaveAction::Resume;
+            queuedWavePlayedMs = 0;
+        }
+        cancelReplyAudio();
+        musicNotice = "Changing quality...";
+    }
+    showMusic();
+}
+
+void clearMusicBrowse() {
+    if (musicBrowsing) {
+        cancelMusicBrowse();
+    }
+    musicBrowsing = false;
+    musicBrowseStarted = 0;
+    browseNotice = "";
+    browseError = "";
+}
+
+void beginMusicBrowse(int offset, bool keepPage = false, bool selectLast = false) {
+    MusicBrowseMode mode = MusicBrowseMode::Likes;
+    if (musicView == MusicView::OfflineList) {
+        mode = MusicBrowseMode::Offline;
+    } else if (musicView == MusicView::SearchResults) {
+        mode = MusicBrowseMode::Search;
+    }
+    if (!keepPage) {
+        musicList = {};
+        musicSelection = 0;
+    }
+    if (mode != MusicBrowseMode::Offline && !hasYandexToken()) {
+        clearMusicBrowse();
+        musicView = MusicView::TokenInput;
+        yandexTokenInput = "";
+        musicError = "";
+    } else if (mode != MusicBrowseMode::Offline && WiFi.status() != WL_CONNECTED) {
+        clearMusicBrowse();
+        browseError = "Connect to Wi-Fi";
+    } else {
+        musicBrowseRequest = requestMusicBrowse(mode, mode == MusicBrowseMode::Search ? musicQuery : String(), offset);
+        musicBrowsing = true;
+        musicBrowseStarted = millis();
+        selectLastOnBrowse = selectLast;
+        browseNotice = "Loading...";
+        browseBufferingShown = false;
+        browseError = "";
+        diagLogf("BROWSE start mode=%d offset=%d heap=%u", int(mode), offset, ESP.getFreeHeap());
+    }
+    showMusic();
+}
+
+bool pagingMusicList() {
+    return (musicView == MusicView::Library || musicView == MusicView::OfflineList) && musicList.pageSize > 0;
+}
+
+void moveMusicPage(int step, bool selectLast = false) {
+    const int offset = musicList.offset + step * musicList.pageSize;
+    if (offset >= 0 && offset < musicList.total) {
+        beginMusicBrowse(offset, true, selectLast);
+    }
+}
+
+void leaveOfflineMusic() {
+    clearMusicBrowse();
+    musicView = MusicView::Player;
+    showMusic();
+}
+
+void openOfflineMusic() {
+    musicView = MusicView::OfflineList;
+    beginMusicBrowse(0);
+}
+
+void openMusicPlayer() {
+    clearMusicBrowse();
+    page = Page::Music;
+    if (!offlineMode && !hasYandexToken()) {
+        yandexTokenInput = "";
+        musicView = MusicView::TokenInput;
+    } else if (offlineMode && !musicRequested && WiFi.status() != WL_CONNECTED) {
+        openOfflineMusic();
+        return;
+    } else {
+        musicView = MusicView::Player;
+    }
+    showMusic();
+}
+
+#if MUSIC_ONLY
+// Standalone build: open the player, going straight to the liked tracks when that is possible.
+void openStandalonePlayer() {
+    openMusicPlayer();
+    if (page == Page::Music && musicView == MusicView::Player && !musicRequested
+        && currentTrack.id.isEmpty() && hasYandexToken() && WiFi.status() == WL_CONNECTED) {
+        musicView = MusicView::Library;
+        beginMusicBrowse(0);
+    }
+}
+#endif
+
+void playMusicSelection() {
+    const auto& item = musicList.items[musicSelection];
+    if (!item.playable) {
+        browseError = "Track unavailable";
+        showMusic();
+        return;
+    }
+    const int index = musicView == MusicView::SearchResults ? musicSelection : item.index;
+    waveMode = false;
+    waveNeedsStart = false;
+    trackRemovedFromLikes = false;
+    offlineMode = musicView == MusicView::OfflineList;
+    const String id = offlineMode ? item.id : String();
+    if (musicView == MusicView::SearchResults) {
+        musicQueue = musicList.items;
+    } else {
+        musicQueue.clear();
+    }
+    clearMusicBrowse();
+    musicView = MusicView::Player;
+    switchMusicTrack(index, 0, id);
+}
+
+void pauseMusic(bool releaseAudio = false) {
+    const uint32_t duration = musicDurationMs();
+    const uint32_t end = duration > 250 ? duration - 250 : 0;
+    musicResumeMs = std::min(musicElapsedMs(), end);
+    musicPaused = true;
+    queuedTrack = -1;
+    if (releaseAudio) {
+        cancelReplyAudio();
+    } else {
+        setMusicPlaybackPaused(true);
+    }
+    musicNotice = "";
+    showMusic();
+}
+
+void resumeMusic() {
+    musicPaused = false;
+    musicResumeMs = 0;
+    setMusicPlaybackPaused(false);
+    showMusic();
+}
+
+const char* musicErrorNotice() {
+    switch (musicFault()) {
+    case MusicFault::Connection: return "Wi-Fi or connection failed";
+    case MusicFault::Interrupted: return "Stream interrupted";
+    case MusicFault::Timeout: return "Music request timed out";
+    case MusicFault::InvalidAudio: return "Invalid audio";
+    case MusicFault::Output: return "Audio output unavailable";
+    case MusicFault::Cache: return "Could not read track from microSD";
+    case MusicFault::Provider: return "Yandex Music did not respond";
+    case MusicFault::Decoder: return "Could not decode MP3";
+    case MusicFault::Memory: return "Not enough memory for music";
+    case MusicFault::None: break;
+    }
+    switch (likedTrackStatus()) {
+    case 401: return "A: replace Yandex token";
+    case 403: return "A: replace Yandex token";
+    case 404: return "Track unavailable";
+    case 409: return "Track unavailable";
+    case 422: return "No liked tracks";
+    case 429: return "Yandex rate limit. Try later";
+    case 503: return "Music service unavailable";
+    case 502: return "Yandex Music did not respond";
+    case 507: return "Check microSD and cached track";
+    case 410: return "Track link refused. Press Enter";
+    default: return "Could not load music";
+    }
+}
+
+void updateMusicReaction() {
+    String id;
+    YandexReactionResult result;
+    if (!takeMusicReaction(id, result)) {
+        return;
+    }
+    const bool readOnly = pendingReactionRead;
+    pendingReactionTrack = "";
+    pendingReactionRead = false;
+    if (id != currentTrack.id) {
+        return;
+    }
+    if (result.status != 200) {
+        if (readOnly) {
+            showMusic();
+            return;
+        }
+        musicError = result.status == 401 || result.status == 403
+            ? "A: check Yandex token" : "Could not save reaction";
+    } else {
+        currentTrack.reaction = result.reaction;
+        if (!readOnly) {
+            musicError = "";
+        }
+        if (!waveMode && !offlineMode && musicQueue.empty() && result.likedCount >= 0) {
+            currentTrack.count = result.likedCount;
+            if (result.likedIndex >= 0 || result.removedIndex >= 0) {
+                trackRemovedFromLikes = result.removedIndex >= 0;
+                musicCursor = trackRemovedFromLikes ? result.removedIndex : result.likedIndex;
+            }
+        }
+    }
+    showMusic();
+}
+
+void toggleMusicReaction(bool dislike) {
+    if (currentTrack.id.isEmpty() || !pendingReactionTrack.isEmpty() || queuedTrack >= 0
+        || (musicRequested && replyAudioState() != ReplyAudioState::Playing)) {
+        return;
+    }
+    const TrackReaction reaction = dislike ? TrackReaction::Dislike : TrackReaction::Like;
+    const bool remove = currentTrack.reaction == reaction;
+    if (!hasYandexToken()) {
+        musicError = "A: set Yandex token";
+    } else if (WiFi.status() != WL_CONNECTED) {
+        musicError = "Connect to Wi-Fi";
+    } else if (requestMusicReaction(currentTrack.id, reaction, remove)) {
+        pendingReactionTrack = currentTrack.id;
+        musicError = "";
+    }
+    showMusic();
+}
+
+void updateMusic() {
+    updateMusicReaction();
+    if (cacheClearArmed && millis() - cacheClearArmedAt >= 5000) {
+        cacheClearArmed = false;
+        if (page == Page::Music && musicView == MusicView::CacheSettings) {
+            showMusic();
+        }
+    }
+    if (page == Page::Music && musicView == MusicView::CacheSettings && shownCacheUsedMB != musicCacheUsedMB()) {
+        showMusic();
+    }
+    if (musicBrowsing && page == Page::Music && browseBufferingShown != musicBrowseBuffering()) {
+        browseBufferingShown = !browseBufferingShown;
+        if (!browseBufferingShown) {
+            musicBrowseStarted = millis();
+        }
+        browseNotice = browseBufferingShown ? "Buffering..." : "Loading...";
+        showMusic();
+    }
+    const auto state = replyAudioState();
+    int browseStatus;
+    MusicList newPage;
+    if (musicBrowsing && takeMusicBrowse(musicBrowseRequest, newPage, browseStatus)) {
+        musicBrowsing = false;
+        musicBrowseStarted = 0;
+        browseNotice = "";
+        browseBufferingShown = false;
+        diagLogf("BROWSE done status=%d items=%u total=%d heap=%u", browseStatus,
+                 unsigned(newPage.items.size()), newPage.total, ESP.getFreeHeap());
+        if (browseStatus == 200) {
+            musicList = std::move(newPage);
+            musicSelection = selectLastOnBrowse && !musicList.items.empty() ? int(musicList.items.size()) - 1 : 0;
+        }
+        if (browseStatus == 200 && musicList.items.empty()) {
+            browseNotice = musicView == MusicView::OfflineList ? "No cached tracks"
+                : (musicView == MusicView::SearchResults ? "No tracks found"
+                : (musicList.total == 0 ? "No liked tracks" : "No tracks on this page"));
+        } else if (browseStatus != 200) {
+            switch (browseStatus) {
+            case 401: case 403: browseError = "A: replace Yandex token"; break;
+            case 507: browseError = "Could not read microSD"; break;
+            case 503: browseError = "Music service unavailable"; break;
+            default: browseError = "Could not load list. Try again"; break;
+            }
+        }
+        showMusic();
+    }
+    if (musicBrowsing && !browseBufferingShown && musicBrowseStarted
+        && millis() - musicBrowseStarted >= MusicBrowseTimeoutMs) {
+        cancelMusicBrowse();
+        musicBrowsing = false;
+        musicBrowseRequest = 0;
+        musicBrowseStarted = 0;
+        browseNotice = "";
+        browseBufferingShown = false;
+        browseError = "Could not load list. Try again";
+        showMusic();
+    }
+    if (!musicRequested) {
+        return;
+    }
+    if (state == ReplyAudioState::Finished && queuedTrack < 0 && !waveMode && !offlineMode
+        && musicQueue.empty() && !pendingReactionTrack.isEmpty() && pendingReactionTrack == currentTrack.id) {
+        return;
+    }
+    if (state == shownMusicState) {
+        if (page == Page::Music && state == ReplyAudioState::Playing && musicView == MusicView::Player
+            && millis() - lastMusicTick >= 500) {
+            lastMusicTick = millis();
+            const bool waiting = musicReconnecting();
+            if (waiting != (musicNotice == ReconnectingNotice)) {
+                musicNotice = waiting ? ReconnectingNotice : "";
+                showMusic();
+            }
+            drawMusicProgress();
+            drawMusicTransfer();
+        }
+        return;
+    }
+    shownMusicState = state;
+    if (state == ReplyAudioState::Loading) {
+        if (page == Page::Music) {
+            showMusic();
+        } else {
+            drawStatusBar();
+        }
+        return;
+    }
+    if (state == ReplyAudioState::Playing || state == ReplyAudioState::Finished) {
+        const auto playing = likedTrack();
+        if (playing.id != currentTrack.id) {
+            trackRemovedFromLikes = false;
+        }
+        if (state == ReplyAudioState::Playing || playing.id != currentTrack.id) {
+            const int oldCount = currentTrack.count;
+            currentTrack = playing;
+            if (!waveMode && musicQueue.empty()) {
+                if (offlineMode || currentTrack.count) {
+                    musicCursor = currentTrack.index;
+                } else {
+                    currentTrack.count = oldCount;
+                }
+            }
+        }
+    }
+    if (state == ReplyAudioState::Playing) {
+        if (offlineMode && currentTrack.reaction == TrackReaction::Unknown && pendingReactionTrack.isEmpty()
+            && WiFi.status() == WL_CONNECTED && hasYandexToken()
+            && requestMusicReaction(currentTrack.id, TrackReaction::None)) {
+            pendingReactionTrack = currentTrack.id;
+            pendingReactionRead = true;
+        }
+        if (!musicPaused) {
+            musicResumeMs = 0;
+        }
+        musicNotice = "";
+    } else {
+        musicRequested = false;
+        if (queuedTrack >= 0) {
+            const int next = queuedTrack;
+            queuedTrack = -1;
+            const uint32_t resume = queuedMusicResumeMs;
+            queuedMusicResumeMs = 0;
+            const String cachedId = std::move(queuedMusicId);
+            queuedMusicId = "";
+            startMusic(next, resume, cachedId, false, queuedWave, queuedWavePlayedMs);
+            return;
+        }
+        const int next = musicCursor + (trackRemovedFromLikes ? 0 : 1);
+        if (state == ReplyAudioState::Finished && (waveMode || next < musicTrackCount())) {
+            const uint32_t played = musicElapsedMs();
+            startMusic(waveMode ? 0 : next, 0, String(), false, WaveAction::Finished, played);
+            return;
+        }
+        if (state == ReplyAudioState::Failed) {
+            const auto fault = musicFault();
+            diagLogf("FAULT fault=%u status=%d elapsed=%lu/%lu heap=%u max=%u", unsigned(fault),
+                     likedTrackStatus(), static_cast<unsigned long>(musicElapsedMs()),
+                     static_cast<unsigned long>(musicDurationMs()), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+            diagLogSnapshot("FAULT-SNAP");
+            diagLogRequestFlush();
+            musicError = musicErrorNotice();
+            const uint32_t duration = musicDurationMs();
+            if (!offlineMode && duration > 250 && (fault == MusicFault::Connection || fault == MusicFault::Timeout
+                                                   || fault == MusicFault::Interrupted)) {
+                musicResumeMs = std::min(musicElapsedMs(), duration - 250);
+            }
+            // A track that is unavailable or unreadable must not stop the queue: step over it.
+            if (likedTrack().count) {
+                currentTrack.count = likedTrack().count;
+            }
+            const int status = likedTrackStatus();
+            const bool trackFault = fault == MusicFault::Decoder || status == 404 || status == 409 || status == 507;
+            if (trackFault && musicSkipped < MaxMusicSkips && (waveMode || next < musicTrackCount())) {
+                ++musicSkipped;
+                startMusic(waveMode ? 0 : next, 0, String(), true, WaveAction::Skip, musicElapsedMs());
+                return;
+            }
+        }
+        musicNotice = "";
+    }
+    showMusic();
+    if (page != Page::Music) {
+        drawStatusBar();
+    }
+}
+
+void editMusicSearch() {
+    const auto& keys = M5Cardputer.Keyboard.keysState();
+    if (keys.enter) {
+        musicQuery.trim();
+        if (!musicQuery.isEmpty()) {
+            musicView = MusicView::SearchResults;
+            beginMusicBrowse(0);
+        }
+        return;
+    }
+    if (keys.tab) {
+        russianMusicSearch = !russianMusicSearch;
+    } else if (keys.del) {
+        if (!musicQuery.isEmpty()) {
+            size_t last = musicQuery.length() - 1;
+            while (last && (uint8_t(musicQuery[last]) & 0xC0) == 0x80) {
+                --last;
+            }
+            musicQuery.remove(last);
+        }
+    } else {
+        constexpr char Latin[] = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+        constexpr const char* Cyrillic[] = {
+            "й", "ц", "у", "к", "е", "н", "г", "ш", "щ", "з", "х", "ъ",
+            "ф", "ы", "в", "а", "п", "р", "о", "л", "д", "ж", "э",
+            "я", "ч", "с", "м", "и", "т", "ь", "б", "ю",
+        };
+        static_assert(sizeof(Latin) - 1 == sizeof(Cyrillic) / sizeof(Cyrillic[0]), "Search keyboard layout");
+        for (unsigned char ch : keys.word) {
+            if (ch < 32 || ch > 126 || musicQuery.length() >= 78) {
+                continue;
+            }
+            const char lowercase = ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch;
+            const char* mapped = russianMusicSearch ? std::strchr(Latin, lowercase) : nullptr;
+            if (mapped) {
+                musicQuery += Cyrillic[mapped - Latin];
+            } else {
+                musicQuery += char(ch);
+            }
+        }
+    }
+    showMusic();
+}
+
+void handleMusicKeys() {
+    auto& keyboard = M5Cardputer.Keyboard;
+    const auto& keys = keyboard.keysState();
+    if (musicView == MusicView::TokenInput) {
+        musicError = "";
+        if (keys.enter) {
+            if (saveYandexToken(yandexTokenInput)) {
+                yandexTokenInput = "";
+                musicView = MusicView::Player;
+            } else {
+                musicError = "Check token";
+            }
+        } else if (keys.tab) {
+            if (clearYandexToken()) {
+                if (!offlineMode) {
+                    if (musicRequested) {
+                        cancelReplyAudio();
+                    }
+                    musicRequested = false;
+                    queuedTrack = -1;
+                    musicQueue.clear();
+                    waveMode = false;
+                    waveNeedsStart = false;
+                    currentTrack = {};
+                    musicPaused = false;
+                    musicResumeMs = 0;
+                    musicResumeNoteId = "";
+                    resumeMusicAfterRecording = false;
+                }
+                clearMusicBrowse();
+                yandexTokenInput = "";
+                musicView = MusicView::Player;
+                musicNotice = "Token removed";
+            } else {
+                musicError = "Could not remove token";
+            }
+        } else if (keys.del && !yandexTokenInput.isEmpty()) {
+            yandexTokenInput.remove(yandexTokenInput.length() - 1);
+        } else {
+            for (uint8_t ch : keys.word) {
+                if (ch > 32 && ch <= 126 && yandexTokenInput.length() < 384) {
+                    yandexTokenInput += char(ch);
+                }
+            }
+        }
+        showMusic();
+        return;
+    }
+    if (musicView == MusicView::SearchInput) {
+        editMusicSearch();
+        return;
+    }
+    if (keyboard.isKeyPressed('h')) {
+        clearMusicBrowse();
+        showScreen(0);
+        return;
+    }
+    if (keyboard.isKeyPressed('a')) {
+        clearMusicBrowse();
+        yandexTokenInput = "";
+        musicError = "";
+        musicView = MusicView::TokenInput;
+        showMusic();
+        return;
+    }
+    if (musicView == MusicView::Equalizer) {
+        if (keyboard.isKeyPressed('e')) {
+            musicView = MusicView::CacheSettings;
+            showMusic();
+            return;
+        }
+        const bool left = keyboard.isKeyPressed(',');
+        const bool right = keyboard.isKeyPressed('/');
+        if (left || right) {
+            musicEqSelection = (musicEqSelection + (right ? 1 : 5)) % 6;
+            showMusic();
+        } else if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            const int step = keyboard.isKeyPressed(';') ? 3 : -3;
+            musicEq[musicEqSelection] = std::max<int8_t>(-12, std::min<int8_t>(12, musicEq[musicEqSelection] + step));
+            setMusicEqualizer(musicEq, 6);
+            preferences.putBytes("musicEq", musicEq, sizeof(musicEq));
+            showMusic();
+        } else if (keyboard.isKeyPressed('r') || keyboard.isKeyPressed('R')) {
+            for (auto& gain : musicEq) {
+                gain = 0;
+            }
+            setMusicEqualizer(musicEq, 6);
+            preferences.putBytes("musicEq", musicEq, sizeof(musicEq));
+            showMusic();
+        }
+        return;
+    }
+    if (musicView == MusicView::CacheSettings) {
+        if (keyboard.isKeyPressed('e')) {
+            cacheClearArmed = false;
+            musicView = MusicView::Equalizer;
+            showMusic();
+            return;
+        }
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            cacheClearArmed = false;
+            musicSettingsSelection = keyboard.isKeyPressed(';') ? 0 : 1;
+            showMusic();
+            return;
+        }
+        const bool left = keyboard.isKeyPressed(',');
+        const bool right = keyboard.isKeyPressed('/');
+        if ((left || right) && musicSettingsSelection == 0) {
+            cacheClearArmed = false;
+            const auto first = std::begin(CacheChoices);
+            const auto last = std::end(CacheChoices);
+            const auto selected = std::lower_bound(first, last, musicCacheUnits);
+            const int size = last - first;
+            const int next = std::max(0, std::min(size - 1, int(selected - first) + (left ? -1 : 1)));
+            musicCacheUnits = CacheChoices[next];
+            preferences.putUChar("cacheSize", musicCacheUnits);
+            setMusicCacheSize(musicCacheUnits);
+            showMusic();
+        } else if (keyboard.keysState().enter) {
+            if (musicSettingsSelection == 1) {
+                musicView = MusicView::Equalizer;
+                showMusic();
+                return;
+            }
+            // Deleting every offline track takes a second Enter, so the key cannot do it by accident.
+            if (cacheClearArmed) {
+                cacheClearArmed = false;
+                clearMusicCache();
+            } else if (hasCachedMusic()) {
+                cacheClearArmed = true;
+                cacheClearArmedAt = millis();
+            }
+            showMusic();
+        }
+        return;
+    }
+    if (keyboard.isKeyPressed('w') && !waveKeyWasDown) {
+        toggleMyWave();
+        return;
+    }
+    if (keyboard.isKeyPressed('s')) {
+        cacheBackView = musicView;
+        musicView = MusicView::CacheSettings;
+        showMusic();
+        return;
+    }
+    if (keyboard.isKeyPressed('c')) {
+        if (musicView == MusicView::OfflineList) {
+            leaveOfflineMusic();
+        } else {
+            openOfflineMusic();
+        }
+        return;
+    }
+    if (keyboard.isKeyPressed('f')) {
+        clearMusicBrowse();
+        musicView = MusicView::SearchInput;
+        showMusic();
+    } else if (keyboard.isKeyPressed('l')) {
+        musicView = MusicView::Library;
+        beginMusicBrowse(0);
+    } else if (keyboard.isKeyPressed('q')) {
+        changeMusicQuality();
+    } else if (musicView == MusicView::Player) {
+        if ((keyboard.isKeyPressed('r') || keyboard.isKeyPressed('R')) && !reactionKeyWasDown) {
+            toggleMusicReaction(keys.shift);
+        } else if (keys.enter) {
+            if (musicRequested && audioBusy()) {
+                if (musicPaused) {
+                    resumeMusic();
+                } else {
+                    pauseMusic();
+                }
+            } else {
+                startMusic(musicCursor, musicResumeMs,
+                           musicResumeMs || trackRemovedFromLikes ? currentTrack.id : String());
+            }
+        } else if (keyboard.isKeyPressed(',') || keyboard.isKeyPressed('/')) {
+            changeTrack(keyboard.isKeyPressed(',') ? -1 : 1);
+        } else if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            setVolumeLevel(volumeLevel + (keyboard.isKeyPressed(';') ? 1 : -1));
+            showMusic();
+        }
+    } else if (!musicBrowsing) {
+        const int count = static_cast<int>(musicList.items.size());
+        if (count && (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.'))) {
+            const int step = keyboard.isKeyPressed(';') ? -1 : 1;
+            const int next = musicSelection + step;
+            if (pagingMusicList() && (next < 0 || next >= count)) {
+                moveMusicPage(step, step < 0);
+            } else {
+                browseError = "";
+                musicSelection = (next + count) % count;
+                showMusic();
+            }
+        } else if (pagingMusicList() && (keyboard.isKeyPressed(',') || keyboard.isKeyPressed('/'))) {
+            moveMusicPage(keyboard.isKeyPressed(',') ? -1 : 1);
+        } else if (keys.enter && count) {
+            playMusicSelection();
+        }
+    }
+}
+
+void updateVoiceVolume() {
+    auto& keyboard = M5Cardputer.Keyboard;
+    bool quieter = false;
+    bool louder = false;
+    for (const auto& key : keyboard.keyList()) {
+        const char base = keyboard.getKeyValue(key).value_first;
+        quieter |= base == '.' || base == ',';
+        louder |= base == ';' || base == '/';
+    }
+    const int direction = static_cast<int>(louder) - static_cast<int>(quieter);
+    const uint32_t now = millis();
+    if (direction && (direction != voiceVolumeDirection
+                      || static_cast<int32_t>(now - nextVoiceVolumeStep) >= 0)) {
+        setVolumeLevel(volumeLevel + direction);
+        nextVoiceVolumeStep = now + (direction != voiceVolumeDirection ? 320 : 90);
+    }
+    voiceVolumeDirection = direction;
+}
+
+void drawLevelDots(int x, int y, int dx, int dy, int value, uint32_t activeColor) {
+    drawDots(*drawTarget, x, y, dx, dy, value, activeColor, themeColors().text);
+}
+
+void drawShadeRow(int i) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int y = 38 + i * 16;
+    const bool selected = i == shadeSelection;
+    invalidate(6, y - 2, display.width() - 12, 16);
+    display.fillRect(6, y - 2, display.width() - 12, 16, theme.panel);
+    if (selected) {
+        display.fillRoundRect(6, y - 2, display.width() - 12, 15, 4, theme.background);
+    }
+    drawText(ShadeLabels[i], 14, y, 110, 1, selected ? theme.accent : theme.heading);
+    if (i == 0 || i == 1) {
+        const int level = i == 0 ? brightnessPct / 10 : volumeLevel;
+        drawLevelDots(134, y + 5, 9, 0, level, selected ? theme.accent : theme.heading);
+        return;
+    }
+    String value;
+    switch (i) {
+        case 2: value = wifiEnabled() ? "ON" : "OFF"; break;
+        case 3: value = silentMode ? "ON" : "OFF"; break;
+        case 4: value = Themes[themeIndex].name; break;
+        default: value = "zzz"; break;
+    }
+    drawText(value.c_str(), 130, y, display.width() - 144, 1, selected ? theme.accent : theme.text);
+}
+
+bool handleLevelShortcuts() {
+    const uint32_t now = millis();
+    if (levelOverlay != LevelOverlay::None && static_cast<int32_t>(now - levelOverlayUntil) >= 0) {
+        levelOverlay = LevelOverlay::None;
+    }
+    auto& keyboard = M5Cardputer.Keyboard;
+    const auto& keys = keyboard.keysState();
+    const bool modifier = keys.ctrl || keys.opt;
+    if (!modifier && !levelArrowLatched) {
+        levelRepeat = 0;
+        return false;
+    }
+    bool up = false;
+    bool down = false;
+    for (const auto& key : keyboard.keyList()) {
+        const char base = keyboard.getKeyValue(key).value_first;
+        up |= base == ';';
+        down |= base == '.';
+    }
+    levelArrowLatched = up || down;
+    if (!modifier) {
+        levelRepeat = 0;
+        return levelArrowLatched;
+    }
+    const int direction = int(up) - int(down);
+    const int command = keys.ctrl ? direction : direction * 2;
+    if (command && (command != levelRepeat || static_cast<int32_t>(now - nextLevelRepeat) >= 0)) {
+        const bool brightness = keys.ctrl;
+        if (brightness) {
+            const uint8_t value = std::max(10, std::min(100, brightnessPct + direction * 10));
+            if (value != brightnessPct) {
+                brightnessPct = value;
+                applyBrightness();
+                brightnessDirty = true;
+                brightnessChangedAt = now;
+            }
+        } else {
+            setVolumeLevel(volumeLevel + direction);
+        }
+        if (page == Page::Shade) {
+            drawShadeRow(brightness ? 0 : 1);
+        } else if (!brightness && page == Page::Music && musicView == MusicView::Player) {
+            drawMusicVolume();
+        }
+        levelOverlay = brightness ? LevelOverlay::Brightness : LevelOverlay::Volume;
+        levelOverlayUntil = now + 1250;
+        nextLevelRepeat = now + (command == levelRepeat ? 130 : 475);
+    }
+    levelRepeat = command;
+    return levelArrowLatched;
+}
+
+void redrawShade() {
+    pageFrame("Quick settings");
+    for (int i = 0; i < ShadeItems; ++i) {
+        drawShadeRow(i);
+    }
+}
+
+void showShade() {
+    shadeSelection = 0;
+    redrawShade();
+    Serial.println("Shade");
+}
+
+void doSleep() {
+    auto& display = M5Cardputer.Display;
+    display.setBrightness(0);
+    while (true) {
+        M5Cardputer.update();
+        if (M5Cardputer.Keyboard.isChange() || M5Cardputer.BtnA.wasPressed()) {
+            break;
+        }
+        delay(20);
+    }
+    delay(150);
+    showScreen(0);
+    presentFrame();
+    applyBrightness();
+}
+
+bool audioBusy() {
+    const auto state = replyAudioState();
+    return state == ReplyAudioState::Loading || state == ReplyAudioState::Playing;
+}
+
+void drawVoice() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int width = display.width();
+    const int height = display.height();
+    constexpr int orbSize = VoiceOrbSize;
+    const int x = (width - orbSize) / 2;
+    const int y = (height - orbSize) / 2;
+    constexpr int center = orbSize / 2;
+    const auto audio = replyAudioState();
+
+    const char* status = "Зажми пробел и говори";
+    int radius = 22;
+    uint32_t color = theme.accent;
+    bool filled = false;
+
+    if (capturing) {
+        color = uiColor(RecordOrbIndex, RecordOrb);
+        filled = true;
+        radius = 16 + voiceMicLevel * 16 / 28;
+        status = warmingUp ? "Включаю микрофон" : "Слушаю";
+    } else if (voicePlayingReply && audio == ReplyAudioState::Playing) {
+        color = uiColor(ReplyOrbIndex, ReplyOrb);
+        filled = true;
+        radius = 16 + replyAudioLevel() * 16 / 28;
+        status = "Гермес говорит · Enter стоп";
+    } else if (voicePlayingReply && audio == ReplyAudioState::Loading) {
+        status = "Готовлю озвучку";
+    } else if (!voiceNoteId.isEmpty()) {
+        if (connection == ConnectionState::Offline) {
+            status = "На microSD · жду связь";
+        } else if (connection == ConnectionState::Sending) {
+            status = "Отправляю";
+        } else {
+            status = "Жду ответ Гермеса";
+        }
+    } else if (*voiceNotice) {
+        status = voiceNotice;
+    }
+
+    if (voiceRadius != radius || voiceColor != color || voiceFilled != filled) {
+        display.fillRect(x, y, orbSize, orbSize, theme.panel);
+        if (filled) {
+            display.fillCircle(x + center, y + center, radius, color);
+        } else {
+            display.drawCircle(x + center, y + center, radius, color);
+        }
+        invalidate(x, y, orbSize, orbSize);
+        voiceRadius = radius;
+        voiceColor = color;
+        voiceFilled = filled;
+    }
+    if (voiceStatus != status) {
+        const int statusY = height - 24;
+        const int captionWidth = width - 12;
+        display.fillRect(6, statusY, captionWidth, 14, theme.panel);
+        display.setFont(&fonts::efontJA_12);
+        drawText(status, std::max(6, (width - display.textWidth(status)) / 2),
+                 statusY, captionWidth, 1, theme.text);
+        display.setFont(&fonts::Font0);
+        invalidate(6, statusY, captionWidth, 14);
+        voiceStatus = status;
+    }
+    if (voiceVolume != volumeLevel) {
+        const int dotX = width - 12;
+        const int dotY = y + 62;
+        display.fillRect(dotX - 3, dotY - 66, 7, 70, theme.panel);
+        drawLevelDots(dotX, dotY, 0, -7, volumeLevel, theme.accent);
+        invalidate(dotX - 3, dotY - 66, 7, 70);
+        voiceVolume = volumeLevel;
+    }
+    lastVoiceDraw = millis();
+}
+
+void enterVoiceMode() {
+    voiceSessionId = newSessionId();
+    voiceNoteId = "";
+    voiceNotice = "";
+    voicePlayingReply = false;
+    if (!audioBusy()) {
+        prepareMic();
+    }
+    page = Page::Voice;
+    voiceRadius = -1;
+    voiceStatus = nullptr;
+    voiceVolume = -1;
+    voiceVolumeDirection = 0;
+    pageFrame("Voice");
+    drawVoice();
+    Serial.printf("Voice mode | free RAM: %u, largest block: %u\n",
+                  ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+}
+
+void exitVoiceMode() {
+    if (voicePlayingReply) {
+        cancelReplyAudio();
+    }
+    voicePlayingReply = false;
+    voiceNoteId = "";
+    musicResumeNoteId = "";
+    stopMic();
+    showScreen(0);
+}
+
+bool playReplyAudio(const String& id) {
+    // Music keeps the speaker until the audio task confirms the stop; the reply stays in the history.
+    if (silentMode || volumeLevel == 0 || audioBusy() || musicRequested || id.isEmpty()) {
+        return false;
+    }
+    stopMic();
+    applyVolume();
+    return requestReplyAudio(id);
+}
+
+void updateReplyAudio() {
+    if ((!voicePlayingReply && !replyingFromText) || audioBusy()) {
+        return;
+    }
+    const bool failed = replyAudioState() == ReplyAudioState::Failed;
+    if (voicePlayingReply) {
+        voicePlayingReply = false;
+        voiceNotice = failed ? "Озвучка недоступна" : "";
+        if (page == Page::Voice) {
+            prepareMic();
+            drawVoice();
+        }
+    }
+    if (replyingFromText) {
+        replyingFromText = false;
+        if (failed && page == Page::Reply) {
+            Serial.println("Reply audio unavailable");
+        }
+    }
+}
+
+void rebootToLauncher() {
+    const esp_partition_t* launcher = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, "app0");
+    if (launcher != nullptr) {
+        const esp_err_t err = esp_ota_set_boot_partition(launcher);
+        Serial.printf("Launcher boot set: %s (sub=%u addr=%#lx)\n",
+                      esp_err_to_name(err), launcher->subtype,
+                      static_cast<unsigned long>(launcher->address));
+    } else {
+        Serial.println("Launcher partition not found");
+    }
+    delay(300);
+    esp_restart();
+}
+
+#if MUSIC_ONLY
+// The launcher's bootloader opens the launcher menu after a deep-sleep wake, so a short
+// timer sleep is the way back out of the standalone player.
+void exitToLauncher() {
+    cancelReplyAudio();
+    musicRequested = false;
+    Serial.println("Returning to launcher");
+    M5Cardputer.Display.setBrightness(0);
+    delay(150);
+    esp_sleep_enable_timer_wakeup(200000);
+    esp_deep_sleep_start();
+}
+#endif
+
+void goBack() {
+    switch (page) {
+    case Page::WirelessDisk:
+        closeWirelessDisk();
+        if (wirelessDiskState() == DiskState::Closed) {
+            showScreen(0);
+        } else {
+            showWirelessDisk();
+        }
+        break;
+    case Page::TextInput:
+    case Page::Phrases: {
+        const bool backToReply = textFollowUp;
+        textFollowUp = false;
+        messageInput = "";
+        if (backToReply) {
+            page = Page::Reply;
+            showReply();
+        } else {
+            showScreen(0);
+        }
+        break;
+    }
+    case Page::NetworkName:
+    case Page::Password:
+        wifiInput = "";
+        page = Page::Wifi;
+        showWifi();
+        break;
+    case Page::Wifi:
+        showScreen(wifiBackPage == Page::Settings ? 3 : 0);
+        break;
+    case Page::Themes:
+        showScreen(3);
+        break;
+    case Page::Help:
+        showScreen(3);
+        break;
+    case Page::Monitor:
+        endCpuMonitor();
+        monitorRunning = false;
+        showScreen(3);
+        break;
+    case Page::Shade:
+        showScreen(0);
+        break;
+    case Page::Reply:
+        showScreen(0);
+        break;
+    default:
+        showScreen(0);
+        break;
+    }
+}
+
+bool isSavedWifi(const String& name) {
+    return std::find(savedWifi, savedWifi + savedWifiCount, name) != savedWifi + savedWifiCount;
+}
+
+void beginPassword(const String& name) {
+    wifiName = name;
+    wifiInput = "";
+    page = Page::Password;
+    showWifiEntry();
+}
+
+void handleWifiKeys() {
+    auto& keyboard = M5Cardputer.Keyboard;
+    const auto pressed = [&keyboard](char key) {
+        return keyboard.isKeyPressed(key);
+    };
+    const size_t count = wifiListCount();
+    if (pressed('k')) {
+        listSavedWifi = !listSavedWifi;
+        wifiSelection = 0;
+        wifiMessage = "";
+    } else if (pressed('s')) {
+        listSavedWifi = false;
+        scanningWifi = true;
+        wifiMessage = "";
+        requestWifiScan();
+    } else if (pressed('a')) {
+        wifiInput = "";
+        page = Page::NetworkName;
+        showWifiEntry();
+        return;
+    } else if (count && pressed(';')) {
+        moveWifiSelection(-1);
+        return;
+    } else if (count && pressed('.')) {
+        moveWifiSelection(1);
+        return;
+    } else if (count && listSavedWifi && pressed('e')) {
+        beginPassword(wifiListName(wifiSelection));
+        return;
+    } else if (count && listSavedWifi && pressed('f')) {
+        wifiMessage = forgetKnownNetwork(wifiListName(wifiSelection)) ? "Network forgotten" : "Could not forget network";
+        savedWifiCount = savedWifiNames(savedWifi);
+    } else if (count && keyboard.keysState().enter) {
+        const String name = wifiListName(wifiSelection);
+        if (isSavedWifi(name)) {
+            if (name == failedWifi) {
+                beginPassword(name);
+            } else {
+                connectSelectedWifi(name);
+            }
+        } else if (nearbyWifi.entries[wifiSelection].secured) {
+            beginPassword(name);
+        } else {
+            storeWifi(name, "");
+        }
+        return;
+    } else {
+        return;
+    }
+    showWifi();
+}
+
+void handleUiKeys(bool backButton) {
+    auto& keyboard = M5Cardputer.Keyboard;
+    const bool editing = page == Page::NetworkName || page == Page::Password || page == Page::TextInput
+        || (page == Page::Music && (musicView == MusicView::SearchInput || musicView == MusicView::TokenInput));
+    const auto& keys = keyboard.keysState();
+    const bool backtick = keyboard.isKeyPressed('`');
+    if (backButton || backtick || (!editing && keys.del)) {
+        if (page == Page::Voice) {
+            exitVoiceMode();
+        } else if (page == Page::Music) {
+            if (musicView == MusicView::Equalizer) {
+                musicView = MusicView::CacheSettings;
+                showMusic();
+                return;
+            }
+            if (musicView == MusicView::CacheSettings) {
+                cacheClearArmed = false;
+                musicView = cacheBackView;
+                showMusic();
+                return;
+            }
+            if (musicView != MusicView::Player) {
+                clearMusicBrowse();
+                musicView = MusicView::Player;
+                yandexTokenInput = "";
+                showMusic();
+                return;
+            }
+            if (musicRequested) {
+                cancelReplyAudio();
+            }
+            musicRequested = false;
+            resumeMusicAfterRecording = false;
+            musicResumeNoteId = "";
+            queuedTrack = -1;
+            musicPaused = false;
+            musicResumeMs = 0;
+            musicNotice = "";
+            musicError = "";
+            showScreen(0);
+#if MUSIC_ONLY
+        } else if (page == Page::MusicHome) {
+            openStandalonePlayer();
+#endif
+        } else if (page == Page::Home && (backButton || backtick)) {
+            page = Page::Shade;
+            showShade();
+        } else {
+            goBack();
+        }
+        return;
+    }
+    const bool topLevel = page == Page::Home || page == Page::History
+        || page == Page::Notifications || page == Page::Settings;
+    if (topLevel && keyboard.isKeyPressed(',')) {
+        showScreen(screenIndex - 1);
+        return;
+    }
+    if (topLevel && keyboard.isKeyPressed('/')) {
+        showScreen(screenIndex + 1);
+        return;
+    }
+    switch (page) {
+    case Page::Home:
+        if ((keys.enter || keyboard.isKeyPressed('.')) && !latestReply.isEmpty()) {
+            replyBackScreen = 0;
+            replyOffset = 0;
+            replyReady = false;
+            page = Page::Reply;
+            showReply();
+        } else if (keyboard.isKeyPressed('u')) {
+            enterWirelessDisk();
+        } else if (keyboard.isKeyPressed('m') || keyboard.isKeyPressed('d')) {
+            openMusicPlayer();
+        } else if (keyboard.isKeyPressed('w')) {
+            openWifi();
+        } else if (keyboard.isKeyPressed('t')) {
+            messageInput = "";
+            textFollowUp = false;
+            page = Page::TextInput;
+            showTextInput();
+        } else if (keyboard.isKeyPressed('p')) {
+            page = Page::Phrases;
+            showPhrases();
+        } else if (keyboard.isKeyPressed('b')) {
+            findBeep();
+        } else if (keyboard.isKeyPressed(';')) {
+            page = Page::Shade;
+            showShade();
+        }
+        break;
+    case Page::Music:
+        handleMusicKeys();
+        break;
+#if MUSIC_ONLY
+    case Page::MusicHome:
+        if (keys.enter) {
+            exitToLauncher();
+        } else if (keyboard.isKeyPressed('w')) {
+            openWifi();
+        } else if (keyboard.isKeyPressed('a')) {
+            page = Page::Music;
+            clearMusicBrowse();
+            yandexTokenInput = "";
+            musicError = "";
+            musicView = MusicView::TokenInput;
+            showMusic();
+        }
+        break;
+#endif
+    case Page::WirelessDisk:
+        if (keyboard.isKeyPressed('u')) {
+            goBack();
+        }
+        break;
+    case Page::TextInput:
+        editMessage();
+        break;
+    case Page::Phrases:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            movePhraseSelection(keyboard.isKeyPressed(';') ? -1 : 1);
+        } else if (keys.enter) {
+            queueTextNote(QuickPhrases[phraseSelection]);
+            homeNotice = "Message queued";
+            showScreen(0);
+        }
+        break;
+    case Page::History:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            moveHistorySelection(keyboard.isKeyPressed(';') ? -1 : 1);
+        } else if (keys.enter) {
+            openHistoryNote();
+        }
+        break;
+    case Page::Notifications:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            moveNotificationSelection(keyboard.isKeyPressed(';') ? -1 : 1);
+        } else if (keys.enter) {
+            openNotification();
+        }
+        break;
+    case Page::Settings:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            const int direction = keyboard.isKeyPressed(';') ? -1 : 1;
+            const int previous = settingsSelection;
+            settingsSelection = (settingsSelection + direction + SettingsItems) % SettingsItems;
+            drawSettingsRow(previous);
+            drawSettingsRow(settingsSelection);
+        } else if (keys.enter) {
+            if (settingsSelection == 0) {
+                openWifi();
+            } else if (settingsSelection == 1) {
+                themeSelection = themeIndex;
+                page = Page::Themes;
+                showThemes();
+            } else if (settingsSelection == 2) {
+                openMonitor();
+            } else {
+                page = Page::Help;
+                showHelp();
+            }
+        }
+        break;
+    case Page::Monitor:
+        if (keys.tab || keyboard.isKeyPressed(',') || keyboard.isKeyPressed('/')) {
+            switchMonitorTab(keyboard.isKeyPressed(',') ? -1 : 1);
+        }
+        break;
+    case Page::Themes:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            const int direction = keyboard.isKeyPressed(';') ? -1 : 1;
+            const int previous = themeSelection;
+            themeSelection = (themeSelection + direction + ThemeCount) % ThemeCount;
+            drawThemeRow(previous);
+            drawThemeRow(themeSelection);
+        } else if (keys.enter) {
+            themeIndex = themeSelection;
+            preferences.putUChar("theme", themeIndex);
+            showThemes();
+        } else {
+            for (size_t i = 0; i < ThemeCount; ++i) {
+                if (keyboard.isKeyPressed('1' + i)) {
+                    themeIndex = i;
+                    themeSelection = i;
+                    preferences.putUChar("theme", themeIndex);
+                    showThemes();
+                    break;
+                }
+            }
+        }
+        break;
+    case Page::Wifi:
+        handleWifiKeys();
+        break;
+    case Page::NetworkName:
+    case Page::Password:
+        editWifi();
+        break;
+    case Page::Shade:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            const int previous = shadeSelection;
+            shadeSelection = (shadeSelection + (keyboard.isKeyPressed(';') ? -1 : 1) + ShadeItems) % ShadeItems;
+            drawShadeRow(previous);
+            drawShadeRow(shadeSelection);
+        } else if (shadeSelection == 0 && (keyboard.isKeyPressed(',') || keyboard.isKeyPressed('/'))) {
+            brightnessPct = std::max(10, std::min(100, brightnessPct + (keyboard.isKeyPressed(',') ? -10 : 10)));
+            applyBrightness();
+            preferences.putUChar("bright", brightnessPct);
+            drawShadeRow(0);
+        } else if (shadeSelection == 1 && (keyboard.isKeyPressed(',') || keyboard.isKeyPressed('/'))) {
+            setVolumeLevel(volumeLevel + (keyboard.isKeyPressed(',') ? -1 : 1));
+            drawShadeRow(1);
+        } else if (shadeSelection == 4 && (keyboard.isKeyPressed(',') || keyboard.isKeyPressed('/'))) {
+            themeIndex = (themeIndex + (keyboard.isKeyPressed(',') ? -1 : 1) + ThemeCount) % ThemeCount;
+            preferences.putUChar("theme", themeIndex);
+            redrawShade();
+        } else if (keys.enter) {
+            if (shadeSelection == 0) {
+                brightnessPct = brightnessPct >= 100 ? 10 : brightnessPct + 20;
+                applyBrightness();
+                preferences.putUChar("bright", brightnessPct);
+                drawShadeRow(0);
+            } else if (shadeSelection == 1) {
+                setVolumeLevel((volumeLevel + 1) % 11);
+                drawShadeRow(1);
+            } else if (shadeSelection == 2) {
+                setWifiEnabled(!wifiEnabled());
+                drawShadeRow(2);
+            } else if (shadeSelection == 3) {
+                silentMode = !silentMode;
+                preferences.putUChar("silent", silentMode ? 1 : 0);
+                drawShadeRow(3);
+            } else if (shadeSelection == 4) {
+                themeIndex = (themeIndex + 1) % ThemeCount;
+                preferences.putUChar("theme", themeIndex);
+                redrawShade();
+            } else {
+                doSleep();
+            }
+        }
+        break;
+    case Page::Help:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            moveHelpSelection(keyboard.isKeyPressed(';') ? -1 : 1);
+        }
+        break;
+    case Page::Voice:
+        if (keys.enter && voicePlayingReply) {
+            cancelReplyAudio();
+            voicePlayingReply = false;
+            voiceNotice = "Озвучка прервана";
+            drawVoice();
+        }
+        break;
+    case Page::Reply:
+        if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
+            const int delta = keyboard.isKeyPressed(';') ? -1 : 1;
+            replyOffset = std::max(0, std::min(replyOffset + delta, replyMaxOffset()));
+            drawReplyText();
+        } else if (keyboard.isKeyPressed('v')) {
+            replyingFromText = playReplyAudio(latestNoteId) || replyingFromText;
+        } else if (keys.enter && replyingFromText) {
+            cancelReplyAudio();
+        } else if (keyboard.isKeyPressed('t')) {
+            messageInput = "";
+            textFollowUp = true;
+            page = Page::TextInput;
+            showTextInput();
+        } else if (keyboard.isKeyPressed('r')) {
+            goBack();
+        }
+        break;
+    }
+}
+
+void updateWifiDisplay() {
+    const bool scanComplete = getWifiScan(nearbyWifi);
+    if (scanComplete) {
+        scanningWifi = false;
+    }
+    if (static_cast<int32_t>(millis() - nextWifiDisplay) < 0 && !scanComplete) {
+        return;
+    }
+    nextWifiDisplay = millis() + 500;
+    const String connected = connectedWifiName();
+    const bool changed = connected != currentWifi;
+    currentWifi = connected;
+    if (changed) {
+        drawStatusBar();
+    }
+    bool attemptFinished = false;
+    if (!pendingWifi.isEmpty() && (currentWifi == pendingWifi || millis() - wifiAttemptedAt > 22000)) {
+        const bool ok = currentWifi == pendingWifi;
+        wifiMessage = ok ? "Connected" : "Failed - Enter to re-type password";
+        failedWifi = ok ? "" : pendingWifi;
+        pendingWifi = "";
+        attemptFinished = true;
+    }
+    if (!failedWifi.isEmpty() && currentWifi == failedWifi) {
+        failedWifi = "";
+    }
+    if (page == Page::Wifi && (changed || scanComplete || attemptFinished)) {
+        showWifi();
+    }
+}
+
+String newSessionId() {
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%08lx%08lx",
+             static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
+    return String(buf);
+}
+
+void writeSessionFile(const String& notePath) {
+    const String sesPath = notePath.substring(0, notePath.length() - 4) + ".ses";
+    File file = SD.open(sesPath, FILE_WRITE);
+    if (file) {
+        file.print(currentSessionId);
+        file.close();
+    }
+}
+
+bool writeHeader(uint32_t sampleCount) {
+    const uint32_t sampleBytes = sampleCount * sizeof(int16_t);
+    WavHeader header;
+    header.riffBytes = sampleBytes + sizeof(WavHeader) - 8;
+    header.dataBytes = sampleBytes;
+    return recording.seek(0)
+        && recording.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header)) == sizeof(header);
+}
+
+bool prepareMic() {
+    if (!micReady) {
+        auto config = M5Cardputer.Mic.config();
+        config.sample_rate = SampleRate;
+        M5Cardputer.Mic.config(config);
+        micReady = M5Cardputer.Mic.begin();
+        micStartedAt = millis();
+    }
+    return micReady;
+}
+
+void stopMic() {
+    if (micReady) {
+        M5Cardputer.Mic.end();
+        micReady = false;
+    }
+}
+
+void recordingError(const char* message, const char* title, const char* detail) {
+    if (page == Page::Voice) {
+        voiceNotice = message;
+        Serial.printf("Voice recording: %s\n", title);
+        drawVoice();
+    } else {
+        screen(title, detail, true);
+    }
+}
+
+void finishRecording(bool usable) {
+    const bool voice = page == Page::Voice;
+    const bool longEnough = savedSamples >= (voice ? MinVoiceSamples : MinRecordSamples);
+    const bool written = usable && longEnough && writeHeader(savedSamples);
+    recording.close();
+    stopMic();
+    capturing = false;
+    draining = false;
+    warmingUp = false;
+    bool savedOk = false;
+    if (written && !SD.exists(savedPath) && SD.rename(temporaryPath, savedPath)) {
+        savedOk = true;
+        writeSessionFile(savedPath);
+        Serial.printf("Saved to microSD | %s\n", savedPath);
+    } else if (usable && !longEnough) {
+        SD.remove(temporaryPath);
+        homeNotice = "Too short - 1.5s min";
+    } else {
+        SD.remove(temporaryPath);
+        homeNotice = "Save failed - check microSD";
+    }
+    unmountCard();
+    releaseCard();
+    drawStatusBar();
+    if (savedOk) {
+        latestReply = "";
+        latestTranscript = "";
+        replyOffset = 0;
+        convStage = 0;
+        awaitingReply = true;
+        replyReady = false;
+        const String noteId = String(savedPath).substring(strlen(Recordings) + 1, strlen(savedPath) - 4);
+        if (resumeMusicAfterRecording) {
+            musicResumeNoteId = noteId;
+        }
+        if (voice) {
+            voiceNoteId = noteId;
+            drawVoice();
+        } else {
+            page = Page::Reply;
+            showReply();
+        }
+        wakeNetwork();
+    } else if (voice) {
+        recordingError(usable && !longEnough ? "Слишком короткая запись" : "Не удалось записать",
+                       homeNotice, "");
+        prepareMic();
+    } else {
+        showHome();
+    }
+}
+
+bool startRecording() {
+    const bool voice = page == Page::Voice;
+    if (!takeCard()) {
+        recordingError("microSD занята · подержи пробел", "Card busy", "Release SPACE and try again");
+        return !voice;
+    }
+    if (!mountCard()) {
+        releaseCard();
+        recordingError("Вставь microSD", "Insert microSD", "Then hold SPACE again");
+        return true;
+    }
+    if (!SD.exists(Recordings) && !SD.mkdir(Recordings)) {
+        unmountCard();
+        releaseCard();
+        recordingError("Ошибка microSD", "Card write error", "Check the microSD card");
+        return true;
+    }
+
+    if (voice) {
+        currentSessionId = voiceSessionId;
+    } else if (!(page == Page::Reply && !currentSessionId.isEmpty())) {
+        currentSessionId = newSessionId();
+    }
+    uint32_t sequence = preferences.getUInt("sequence", 0) + 1;
+    preferences.putUInt("sequence", sequence);
+    do {
+        const auto id = static_cast<unsigned long>(esp_random());
+        snprintf(temporaryPath, sizeof(temporaryPath), "%s/%08lx%08lx.part", Recordings,
+                 static_cast<unsigned long>(sequence), id);
+        snprintf(savedPath, sizeof(savedPath), "%s/%08lx%08lx.wav", Recordings,
+                 static_cast<unsigned long>(sequence), id);
+    } while (SD.exists(temporaryPath) || SD.exists(savedPath));
+
+    recording = SD.open(temporaryPath, FILE_WRITE);
+    savedSamples = 0;
+    if (!recording || !writeHeader(0)) {
+        recording.close();
+        SD.remove(temporaryPath);
+        unmountCard();
+        releaseCard();
+        recordingError("Ошибка microSD", "Card write error", "Check the microSD card");
+        return true;
+    }
+    if (!prepareMic()) {
+        recording.close();
+        SD.remove(temporaryPath);
+        unmountCard();
+        releaseCard();
+        recordingError("Микрофон недоступен", "Microphone error", "Try again with SPACE");
+        return true;
+    }
+
+    capturing = true;
+    homeNotice = "";
+    std::fill_n(meter, MeterBars, 0);
+    warmingUp = M5.getBoard() == m5::board_t::board_M5CardputerADV
+        && millis() - micStartedAt < CodecWarmupMs;
+    if (voice) {
+        voiceNotice = "";
+        voiceMicLevel = 0;
+        drawStatusBar();
+        drawVoice();
+    } else if (warmingUp) {
+        screen("Mic starting", "Hold SPACE until Recording", true);
+    } else {
+        screen("Recording", "Release SPACE to save", true);
+    }
+    return true;
+}
+
+void captureBlock(bool keyDown) {
+    if (warmingUp) {
+        if (!keyDown) {
+            finishRecording(true);
+            return;
+        }
+        if (millis() - micStartedAt < CodecWarmupMs) {
+            return;
+        }
+        warmingUp = false;
+        if (page == Page::Voice) {
+            drawVoice();
+        } else {
+            screen("Recording", "Release SPACE to save", true);
+        }
+    }
+    if (draining) {
+        if (M5Cardputer.Mic.isRecording()) {
+            if (millis() - lastCaptureAt > 1000) {
+                finishRecording(false);
+            }
+            return;
+        }
+        if (recording.write(reinterpret_cast<const uint8_t*>(samples), sizeof(samples)) != sizeof(samples)) {
+            finishRecording(false);
+            return;
+        }
+        savedSamples += BlockSamples;
+        draining = false;
+        updateMeter();
+    }
+
+    if (!keyDown || savedSamples + BlockSamples > MaxSamples) {
+        finishRecording(true);
+    } else if (M5Cardputer.Mic.record(samples, BlockSamples, SampleRate)) {
+        lastCaptureAt = millis();
+        draining = true;
+    } else {
+        finishRecording(false);
+    }
+}
+
+void reportStatus() {
+    Serial.printf("RAM: %u bytes free, %u largest block, %u minimum free; PSRAM: %u bytes\n",
+                  ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap(), ESP.getPsramSize());
+    const esp_partition_t* app = esp_ota_get_running_partition();
+    Serial.printf("Flash: %u bytes chip; %u bytes Hermes image; %lu bytes app partition\n",
+                  ESP.getFlashChipSize(), ESP.getSketchSize(),
+                  static_cast<unsigned long>(app ? app->size : 0));
+    Serial.printf("Display: %s, %lu frame updates; volume %u/10\n",
+                  frameBuffer ? "4-bit framebuffer" : "direct",
+                  static_cast<unsigned long>(framesPresented), volumeLevel);
+    Serial.printf("WiFi: %d dBm, channel %d, tx %d\n", WiFi.RSSI(), WiFi.channel(), WiFi.getTxPower());
+    Serial.printf("Audio: state %u busy %d silent %d elapsed %lu/%lu notice %s error %s\n",
+                  static_cast<unsigned>(replyAudioState()), audioBusy() ? 1 : 0, silentMode ? 1 : 0,
+                  static_cast<unsigned long>(musicElapsedMs()), static_cast<unsigned long>(musicDurationMs()),
+                  musicNotice, musicError);
+    Serial.printf("Cardputer AUX: %s\n",
+                  M5.getBoard() == m5::board_t::board_M5CardputerADV ? "3.5mm" : "unavailable");
+    if (!takeCard()) {
+        Serial.println("Hermes recorder: microSD busy");
+        return;
+    }
+    if (!mountCard()) {
+        releaseCard();
+        Serial.println("Hermes recorder: microSD unavailable");
+        return;
+    }
+    unsigned recordings = 0;
+    File directory = SD.open(Recordings);
+    if (directory && directory.isDirectory()) {
+        for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+            if (!entry.isDirectory() && String(entry.name()).endsWith(".wav")) {
+                ++recordings;
+            }
+            entry.close();
+        }
+    }
+    directory.close();
+    unmountCard();
+    releaseCard();
+    Serial.printf("Hermes recorder: microSD ready, WAV files: %u, screen: %dx%d\n",
+                  recordings, M5Cardputer.Display.width(), M5Cardputer.Display.height());
+}
+
+void walkCard(const char* path, int depth) {
+    File directory = SD.open(path);
+    if (!directory || !directory.isDirectory()) {
+        return;
+    }
+    for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+        String full(path);
+        if (!full.endsWith("/")) {
+            full += "/";
+        }
+        full += entry.name();
+        if (entry.isDirectory()) {
+            Serial.printf("DIR   %s/\n", full.c_str());
+            if (depth < 4) {
+                walkCard(full.c_str(), depth + 1);
+            }
+        } else {
+            Serial.printf("FILE  %10lu  %s\n", static_cast<unsigned long>(entry.size()), full.c_str());
+        }
+        entry.close();
+    }
+    directory.close();
+}
+
+void listCard() {
+    if (!takeCard()) {
+        Serial.println("DIR: card busy");
+        return;
+    }
+    if (!mountCard()) {
+        releaseCard();
+        Serial.println("DIR: no card");
+        return;
+    }
+    walkCard("/", 0);
+    Serial.printf("CARD  total=%llu used=%llu\n",
+                  static_cast<unsigned long long>(SD.totalBytes()),
+                  static_cast<unsigned long long>(SD.usedBytes()));
+    unmountCard();
+    releaseCard();
+}
+
+bool removeCardPath(const String& path) {
+    File entry = SD.open(path);
+    if (!entry) {
+        return false;
+    }
+    const bool directory = entry.isDirectory();
+    entry.close();
+    if (!directory) {
+        return SD.remove(path);
+    }
+    std::vector<String> children;
+    File dir = SD.open(path);
+    for (File child = dir.openNextFile(); child; child = dir.openNextFile()) {
+        String full(path);
+        if (!full.endsWith("/")) {
+            full += "/";
+        }
+        full += child.name();
+        children.push_back(full);
+        child.close();
+    }
+    dir.close();
+    for (const String& child : children) {
+        if (!removeCardPath(child)) {
+            return false;
+        }
+    }
+    return SD.rmdir(path);
+}
+
+void dumpFlash(uint32_t addr, uint32_t size, const String& path) {
+    if (!takeCard()) {
+        Serial.println("Dump: card busy");
+        return;
+    }
+    if (!mountCard()) {
+        releaseCard();
+        Serial.println("Dump: no card");
+        return;
+    }
+    File file = SD.open(path, FILE_WRITE);
+    if (!file) {
+        unmountCard();
+        releaseCard();
+        Serial.println("Dump: open failed");
+        return;
+    }
+    static uint8_t buffer[4096];
+    uint32_t done = 0;
+    bool ok = true;
+    while (done < size) {
+        const uint32_t chunk = std::min<uint32_t>(sizeof(buffer), size - done);
+        if (spi_flash_read(addr + done, buffer, chunk) != ESP_OK) {
+            ok = false;
+            break;
+        }
+        if (file.write(buffer, chunk) != chunk) {
+            ok = false;
+            break;
+        }
+        done += chunk;
+    }
+    file.close();
+    unmountCard();
+    releaseCard();
+    Serial.println(ok ? "Dumped" : "Dump failed");
+}
+
+void cleanJunk() {
+    if (!takeCard()) {
+        Serial.println("CLEAN: card busy");
+        return;
+    }
+    unsigned removed = 0;
+    if (mountCard()) {
+        std::vector<String> targets;
+        File directory = SD.open(Recordings);
+        if (directory && directory.isDirectory()) {
+            for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+                const String name = entry.name();
+                if (!entry.isDirectory()) {
+                    const bool part = name.endsWith(".part");
+                    const bool tinyWav = name.endsWith(".wav") && entry.size() < 5000;
+                    if (part || tinyWav) {
+                        targets.push_back(String(Recordings) + "/" + name);
+                        if (tinyWav) {
+                            const String id = name.substring(0, name.length() - 4);
+                            targets.push_back(String(Recordings) + "/" + id + ".txt");
+                            targets.push_back(String(Recordings) + "/" + id + ".msg");
+                        }
+                    }
+                }
+                entry.close();
+            }
+        }
+        directory.close();
+        for (const String& path : targets) {
+            if (SD.exists(path) && SD.remove(path)) {
+                ++removed;
+            }
+        }
+        unmountCard();
+    }
+    releaseCard();
+    Serial.printf("CLEAN: removed %u junk files\n", removed);
+}
+
+void checkSerial() {
+    while (Serial.available()) {
+        const char ch = Serial.read();
+        if (serialLine.isEmpty() && ch == '?') {
+            reportStatus();
+        } else if (ch == '\n') {
+            serialLine.trim();
+            if (serialLine.startsWith("TOKEN ")) {
+                Serial.println(saveBridgeToken(serialLine.substring(6)) ? "Token stored" : "Token invalid");
+            } else if (serialLine.startsWith("YANDEX ")) {
+                const bool saved = saveYandexToken(serialLine.substring(7));
+                Serial.println(saved ? "Yandex token stored" : "Yandex token invalid");
+                if (saved && page == Page::Music && musicView == MusicView::TokenInput) {
+                    yandexTokenInput = "";
+                    musicError = "";
+                    musicView = MusicView::Player;
+                    showMusic();
+                }
+            } else if (serialLine == "DIR") {
+                listCard();
+            } else if (serialLine.startsWith("DEL ")) {
+                const String path = serialLine.substring(4);
+                if (path.startsWith("/hermes")) {
+                    Serial.println("Recordings are protected");
+                } else if (!takeCard()) {
+                    Serial.println("Delete failed");
+                } else {
+                    bool removed = false;
+                    if (mountCard()) {
+                        removed = removeCardPath(path);
+                        unmountCard();
+                    }
+                    releaseCard();
+                    Serial.println(removed ? "Deleted" : "Delete failed");
+                }
+            } else if (serialLine == "LAUNCHER") {
+#if MUSIC_ONLY
+                exitToLauncher();
+#else
+                Serial.println("Rebooting to launcher");
+                rebootToLauncher();
+#endif
+            } else if (serialLine == "BOOTREC") {
+                const esp_partition_t* rec = esp_partition_find_first(
+                    ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, "hermes");
+                Serial.println(rec ? esp_err_to_name(esp_ota_set_boot_partition(rec)) : "hermes not found");
+            } else if (serialLine == "CLEAN") {
+                cleanJunk();
+            } else if (serialLine == "CFG") {
+                if (takeCard()) {
+                    if (mountCard()) {
+                        File f = SD.open("/config.conf", FILE_READ);
+                        if (f) {
+                            Serial.println(f.readString());
+                            f.close();
+                        } else {
+                            Serial.println("no config.conf");
+                        }
+                        unmountCard();
+                    }
+                    releaseCard();
+                }
+            } else if (serialLine.startsWith("DUMP ")) {
+                const int a = serialLine.indexOf(' ', 5);
+                const int b = serialLine.indexOf(' ', a + 1);
+                if (a > 0 && b > a) {
+                    const uint32_t addr = strtoul(serialLine.substring(5, a).c_str(), nullptr, 16);
+                    const uint32_t size = strtoul(serialLine.substring(a + 1, b).c_str(), nullptr, 16);
+                    dumpFlash(addr, size, serialLine.substring(b + 1));
+                }
+            } else if (serialLine == "MB") {
+                openMusicPlayer();
+                musicView = MusicView::Library;
+                beginMusicBrowse(0);
+            } else if (serialLine == "MC") {
+                openMusicPlayer();
+                openOfflineMusic();
+            } else if (serialLine == "MP") {
+                openMusicPlayer();
+                startMusic(0);
+            } else if (serialLine == "M2") {
+                openMusicPlayer();
+                musicView = MusicView::Library;
+                beginMusicBrowse(12);
+            } else if (serialLine == "M3") {
+                openMusicPlayer();
+                musicView = MusicView::Library;
+                beginMusicBrowse(24);
+            } else if (serialLine == "MX") {
+                yandexDropLikesPageCache();
+                Serial.printf("Music page cache dropped, heap %u max %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+            } else if (serialLine == "MN") {
+                openMusicPlayer();
+                changeTrack(1);
+            } else if (serialLine == "MPREV") {
+                openMusicPlayer();
+                changeTrack(-1);
+            } else if (serialLine == "MSTOP") {
+                queuedTrack = -1;
+                if (musicRequested) {
+                    musicRequested = false;
+                    cancelReplyAudio();
+                    musicNotice = "";
+                    showMusic();
+                }
+            } else if (serialLine == "MR") {
+                toggleMusicReaction(false);
+            } else if (serialLine == "MW") {
+                openMusicPlayer();
+                if (!waveMode) {
+                    toggleMyWave();
+                } else {
+                    waveNeedsStart = true;
+                    startMusic(0, 0, String(), false, WaveAction::Start);
+                }
+            } else if (serialLine.startsWith("MT ")) {
+                const int index = serialLine.substring(3).toInt();
+                openMusicPlayer();
+                waveMode = false;
+                offlineMode = false;
+                startMusic(index);
+            } else if (serialLine == "LOG") {
+                diagLogDump();
+            } else if (serialLine == "LOGS") {
+                diagLogStatus();
+            } else if (serialLine == "LOGC") {
+                diagLogClear();
+            } else if (serialLine == "MS") {
+                openMusicPlayer();
+                musicView = MusicView::CacheSettings;
+                showMusic();
+            } else if (serialLine == "ME") {
+                openMusicPlayer();
+                musicView = MusicView::Equalizer;
+                showMusic();
+            } else if (serialLine.startsWith("MG ")) {
+                const int space = serialLine.indexOf(' ', 3);
+                if (space > 3) {
+                    const int band = serialLine.substring(3, space).toInt();
+                    const int gain = serialLine.substring(space + 1).toInt();
+                    if (band >= 0 && band < 6) {
+                        musicEq[band] = std::max(-12, std::min(12, gain));
+                        setMusicEqualizer(musicEq, 6);
+                        preferences.putBytes("musicEq", musicEq, sizeof(musicEq));
+                        Serial.printf("EQ band %d = %d dB\n", band, musicEq[band]);
+                    }
+                }
+            }
+            serialLine = "";
+        } else if (serialLine.length() < (serialLine.startsWith("YANDEX ") ? 392 : 80)) {
+            serialLine += ch;
+        }
+    }
+}
+
+void handleConnectionEvents() {
+    static NetworkEvent event;
+    if (capturing || !getNetworkEvent(event)) {
+        return;
+    }
+    connection = event.state;
+    drawStatusBar();
+    if (connection == ConnectionState::Reply || connection == ConnectionState::ReplyError) {
+        if (resumeMusicAfterRecording && musicResumeNoteId == event.id) {
+            musicResumeNoteId = "";
+        }
+        if (page == Page::Voice && voiceNoteId != event.id) {
+            return;
+        }
+        String transcript;
+        String reply;
+        String session;
+        if (loadNoteFields(event.id, transcript, reply, session)) {
+            latestTranscript = transcript;
+            latestReply = reply;
+            currentSessionId = session;
+        } else {
+            latestReply = event.text;
+            latestTranscript = event.transcript;
+            currentSessionId = event.session;
+        }
+        latestNoteId = event.id;
+        replyOffset = 0;
+        convStage = 2;
+        awaitingReply = false;
+        replyReady = true;
+        homeNotice = "";
+        if (page == Page::Voice) {
+            voiceNoteId = "";
+            voicePlayingReply = connection == ConnectionState::Reply && playReplyAudio(latestNoteId);
+            if (!voicePlayingReply) {
+                voiceNotice = connection == ConnectionState::ReplyError
+                    ? "Ошибка Гермеса" : "Ответ сохранён в истории";
+                if (!audioBusy()) {
+                    prepareMic();
+                }
+            }
+            drawVoice();
+        } else if (page == Page::Reply) {
+            drawReplyText();
+        } else if (page == Page::Home) {
+            showHome();
+        }
+    } else if (connection == ConnectionState::Transcript) {
+        latestTranscript = event.transcript;
+        convStage = 1;
+        if (page == Page::Reply && awaitingReply) {
+            drawReplyText();
+        }
+    } else if (connection == ConnectionState::Waiting || connection == ConnectionState::Sending) {
+        if (page == Page::Reply && awaitingReply) {
+            drawReplyText();
+        }
+    } else if (page == Page::Home) {
+        drawHomeNotice();
+    }
+}
+
+}  // namespace
+
+void setup() {
+    Serial.begin(115200);
+    trackTaskStack(getArduinoLoopTaskStackSize());
+    diagLogInit();
+    auto config = M5.config();
+    config.internal_spk = true;
+    M5Cardputer.begin(config, true);
+    auto& display = M5Cardputer.Display;
+    display.setRotation(DisplayRotation);
+    static LGFX_Sprite frame(&display);
+    frame.setColorDepth(4);
+    if (frame.createSprite(display.width(), display.height()) && frame.getPalette()) {
+        frameBuffer = &frame;
+    } else {
+        frame.deleteSprite();
+    }
+    drawTarget = frameBuffer ? static_cast<LovyanGFX*>(frameBuffer) : &display;
+    updateDeviceFlash();
+    SPI.begin(SdClock, SdMiso, SdMosi, 12);
+    if (preferences.begin("hermes-rec", false)) {
+        themeIndex = preferences.getUChar("theme", 0) % ThemeCount;
+        brightnessPct = std::max(10, std::min(100, static_cast<int>(preferences.getUChar("bright", 80))));
+        volumeLevel = std::min(10, static_cast<int>(preferences.getUChar("volume", 8)));
+        musicQuality = std::min<uint8_t>(2, preferences.getUChar("musicQuality", 0));
+        musicBassLevel = std::min<uint8_t>(3, preferences.getUChar("musicBass", 0));
+        setMusicBass(musicBassLevel);
+        if (preferences.isKey("musicEq")
+            && preferences.getBytes("musicEq", musicEq, sizeof(musicEq)) == sizeof(musicEq)) {
+            setMusicEqualizer(musicEq, 6);
+        }
+        musicCacheUnits = preferences.getUChar("cacheSize", DefaultCacheUnits);
+        if (std::find(std::begin(CacheChoices), std::end(CacheChoices), musicCacheUnits) == std::end(CacheChoices)) {
+            musicCacheUnits = DefaultCacheUnits;
+        }
+        silentMode = preferences.getUChar("silent", 0) != 0;
+        const uint32_t savedEpoch = preferences.getUInt("epoch", 0);
+        if (time(nullptr) < 1700000000 && savedEpoch >= 1700000000) {
+            timeval tv{};
+            tv.tv_sec = static_cast<time_t>(savedEpoch);
+            settimeofday(&tv, nullptr);
+        }
+    }
+    applyBrightness();
+    applyVolume();
+    batteryLevel = M5.Power.getBatteryLevel();
+    beginNetwork();
+#if MUSIC_ONLY
+    openStandalonePlayer();
+#else
+    loadSavedReply();
+    loadEvents();
+    homeStatsCache = gatherHomeStats();
+    homeStatsLoaded = homeStatsCache.freeBytes != UINT64_MAX;
+    historyLoaded = loadHistory();
+    historyDirty = !historyLoaded;
+    showHome();
+#endif
+    presentFrame();
+    setMusicCacheSize(musicCacheUnits);
+    beginAudio();
+}
+
+void loop() {
+    M5Cardputer.update();
+    const bool keyDown = M5Cardputer.Keyboard.isKeyPressed(' ');
+    const bool backButton = M5Cardputer.BtnA.wasPressed();
+    const bool levelShortcut = handleLevelShortcuts();
+    const auto& modifiers = M5Cardputer.Keyboard.keysState();
+    const bool adjustingLevel = levelOverlay != LevelOverlay::None || modifiers.ctrl || modifiers.opt;
+    if (!capturing && (backButton || (M5Cardputer.Keyboard.isChange() && !levelShortcut))) {
+        handleUiKeys(backButton);
+    }
+    if (keyDown && !keyWasDown) {
+        spaceDownAt = millis();
+        spaceHoldStarted = false;
+    }
+    const bool editingSpace = page == Page::TextInput || page == Page::NetworkName || page == Page::Password
+        || page == Page::Music || page == Page::WirelessDisk
+#if MUSIC_ONLY
+        || page == Page::MusicHome
+#endif
+        ;
+    const bool voice = page == Page::Voice;
+    if (voice) {
+        if (levelShortcut) {
+            voiceVolumeDirection = 0;
+        } else {
+            updateVoiceVolume();
+        }
+        if (voiceVolume != volumeLevel) {
+            drawVoice();
+            presentFrame();
+        }
+    }
+    if (keyDown && !capturing && !editingSpace && !spaceHoldStarted
+        && millis() - spaceDownAt >= (voice ? VoiceHoldMs : RecordHoldMs)) {
+        doubleTapDeadline = 0;
+        spaceTapCount = 0;
+        if (musicRequested && audioBusy()) {
+            if (!replyAudioCancelled()) {
+                resumeMusicAfterRecording = !musicPaused;
+                musicResumeNoteId = "";
+                pauseMusic(true);
+            }
+        } else if (audioBusy() || (voice && !voiceNoteId.isEmpty())) {
+            spaceHoldStarted = true;
+        } else if (!voice || millis() - lastVoiceDraw >= 35) {
+            spaceHoldStarted = startRecording();
+        }
+    }
+    if (capturing) {
+        captureBlock(keyDown);
+    } else {
+        updateReplyAudio();
+        updateMusic();
+#if MUSIC_ONLY
+        // Standalone build: when Wi-Fi comes up, open the liked tracks instead of
+        // leaving the user on an empty player.
+        static bool musicWasOnline = false;
+        const bool musicOnline = WiFi.status() == WL_CONNECTED;
+        const bool musicJustOnline = musicOnline && !musicWasOnline;
+        musicWasOnline = musicOnline;
+        if (musicJustOnline) {
+            openStandalonePlayer();
+        }
+#endif
+        if (page == Page::WirelessDisk && shownDiskState != wirelessDiskState()) {
+            if (wirelessDiskState() == DiskState::Closed) {
+                showScreen(0);
+            } else {
+                showWirelessDisk();
+            }
+        }
+        if (page == Page::Monitor && !adjustingLevel) {
+            updateMonitorScroll();
+            updateMonitor();
+        } else if (page == Page::Monitor) {
+            monitorScrollDirection = 0;
+        } else if (monitorRunning) {
+            endCpuMonitor();
+            monitorRunning = false;
+        }
+        checkSerial();
+        {
+            static uint32_t lastDiagLog = 0;
+            if (millis() - lastDiagLog >= 15000) {
+                lastDiagLog = millis();
+                diagLogSnapshot("HB");
+            }
+        }
+        if (!adjustingLevel && volumeDirty && millis() - volumeChangedAt >= 450 && !audioBusy()) {
+            volumeDirty = preferences.putUChar("volume", volumeLevel) != sizeof(volumeLevel);
+            volumeChangedAt = millis();
+        }
+        if (!adjustingLevel && brightnessDirty && millis() - brightnessChangedAt >= 450 && !audioBusy()) {
+            brightnessDirty = preferences.putUChar("bright", brightnessPct) != sizeof(brightnessPct);
+            brightnessChangedAt = millis();
+        }
+        if (!adjustingLevel && takeEventsUpdated()) {
+            loadEvents();
+            drawStatusBar();
+            if (page == Page::Notifications) {
+                showNotifications();
+            }
+        }
+        if (!adjustingLevel && millis() - lastBatteryCheck >= 5000) {
+            lastBatteryCheck = millis();
+            const int level = M5.Power.getBatteryLevel();
+            const bool batteryChanged = level != batteryLevel;
+            if (batteryChanged) {
+                batteryLevel = level;
+            }
+            const time_t now = time(nullptr);
+            const int minute = now >= 1700000000 ? static_cast<int>(now / 60) : -1;
+            if (minute != lastClockMinute || batteryChanged) {
+                lastClockMinute = minute;
+                drawStatusBar();
+            }
+            if (now >= 1700000000) {
+                const int hour = static_cast<int>(now / 3600);
+                if (hour != lastSavedHour) {
+                    lastSavedHour = hour;
+                    preferences.putUInt("epoch", static_cast<uint32_t>(now));
+                }
+            }
+        }
+        if (!adjustingLevel && page != Page::WirelessDisk && page != Page::Monitor
+            && !audioBusy() && millis() - lastFreeCheck >= 10000) {
+            lastFreeCheck = millis();
+#if !MUSIC_ONLY
+            const HomeStats fresh = gatherHomeStats();
+            if (fresh.freeBytes != UINT64_MAX) {
+                homeStatsCache = fresh;
+                homeStatsLoaded = true;
+            }
+            const bool freeChanged = lastCardFree != homeStatsCache.freeBytes;
+            lastCardFree = homeStatsCache.freeBytes;
+            if (loadHistory()) {
+                historyLoaded = true;
+                historyDirty = false;
+            }
+            if (page == Page::Home && freeChanged) {
+                drawFreeWidget(156, 24, drawTarget->width() - 164, 32, lastCardFree);
+            }
+#endif
+        }
+    }
+    if (page == Page::Voice && millis() - lastVoiceDraw >= 35) {
+        drawVoice();
+    }
+    if (!keyDown && keyWasDown && page == Page::Home && !capturing && !spaceHoldStarted) {
+        if (lastSpaceTap != 0 && spaceDownAt - lastSpaceTap < 450) {
+            spaceTapCount++;
+        } else {
+            spaceTapCount = 1;
+        }
+        lastSpaceTap = millis();
+        if (spaceTapCount >= 3) {
+            spaceTapCount = 0;
+            doubleTapDeadline = 0;
+            enterVoiceMode();
+        } else if (spaceTapCount == 2) {
+            doubleTapDeadline = millis() + 450;
+        }
+    }
+    if (!keyDown && doubleTapDeadline != 0 && static_cast<int32_t>(millis() - doubleTapDeadline) >= 0) {
+        doubleTapDeadline = 0;
+        spaceTapCount = 0;
+        if (page == Page::Home && !capturing) {
+            messageInput = "";
+            textFollowUp = false;
+            page = Page::TextInput;
+            showTextInput();
+        }
+    }
+    handleConnectionEvents();
+    if (resumeMusicAfterRecording && musicResumeNoteId.isEmpty() && !keyDown && !capturing
+        && !audioBusy() && !musicRequested) {
+        startMusic(musicCursor, musicResumeMs, currentTrack.id);
+        drawStatusBar();
+    }
+    updateWifiDisplay();
+    presentFrame();
+    keyWasDown = keyDown;
+    reactionKeyWasDown = M5Cardputer.Keyboard.isKeyPressed('r') || M5Cardputer.Keyboard.isKeyPressed('R');
+    waveKeyWasDown = M5Cardputer.Keyboard.isKeyPressed('w');
+    delay(1);
+}

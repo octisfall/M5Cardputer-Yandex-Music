@@ -10,6 +10,12 @@ Extracted from the author's Hermes M5Cardputer firmware and packaged as a reusab
 
 <sub>The player of the originating firmware — liked tracks · now playing · My Wave (rendered from its drawing code).</sub>
 
+## Standalone Cardputer firmware
+
+Build the complete player with the `music` PlatformIO profile in [firmware/cardputer](firmware/cardputer).
+See the [build and launcher instructions](firmware/cardputer/docs/STANDALONE.md) for the
+`yandex` slot, keyboard controls, and FAT32 microSD cache.
+
 ## Features
 
 - OAuth token kept in NVS; liked tracks (pages of 12, cached 30 min), search (24 results), My Wave radio.
