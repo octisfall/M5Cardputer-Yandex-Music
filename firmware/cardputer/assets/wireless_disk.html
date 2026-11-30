@@ -1,0 +1,91 @@
+<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Беспроводная флешка</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101c2c;color:#f1f6fc;font:16px system-ui,sans-serif}
+main{max-width:40rem;margin:auto;padding:24px}h1{font-size:1.65rem}h2{font-size:1.1rem}
+button,input::file-selector-button{font:inherit;color:#101c2c;background:#68e4c4;border:0;border-radius:6px;padding:9px 12px;cursor:pointer}
+button:disabled{opacity:.55}input{max-width:100%;font:inherit;color:inherit}form{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px}ul{list-style:none;padding:0}
+li{background:#1c2d41;border-radius:6px;margin-bottom:6px}a,li button{display:block;padding:10px;color:#a9f7e6;overflow-wrap:anywhere}
+li button{width:100%;text-align:left;background:none}nav{display:flex;align-items:center;gap:12px;overflow-wrap:anywhere;margin-bottom:16px}
+progress{width:100%;accent-color:#68e4c4}p{overflow-wrap:anywhere}
+</style>
+<main><h1>Беспроводная флешка</h1>
+<nav aria-label="Текущая папка"><button id="up" type="button" disabled>↑ Вверх</button><span id="path">/</span></nav>
+<form id="form"><input id="pick" type="file" multiple aria-label="Выбрать файлы" required>
+<button id="send">Загрузить</button></form><p id="status" role="status"></p>
+<progress id="bar" max="1" hidden></progress>
+<header><h2>Файлы на microSD</h2><button id="refresh" type="button">Обновить</button></header>
+<ul id="files"></ul><p id="empty" hidden>Пока здесь пусто.</p></main>
+<script>
+const el = id => document.getElementById(id);
+const pick = el('pick'), send = el('send'), refresh = el('refresh'), statusLine = el('status'), bar = el('bar');
+let folder = [];
+let busy = false;
+const fileUrl = (route, path) => route + '/' + path.map(encodeURIComponent).join('/');
+async function list(next = folder) {
+  const res = await fetch(fileUrl('/files', next));
+  if (!res.ok) throw Error(await res.text());
+  const entries = (await res.text()).split('\n').filter(Boolean);
+  entries.sort((a, b) => a[0].localeCompare(b[0]) || a.slice(1).localeCompare(b.slice(1)));
+  const items = document.createDocumentFragment();
+  for (const entry of entries) {
+    const name = entry.slice(1), location = [...next, name];
+    const item = document.createElement('li');
+    if (entry[0] === 'D') {
+      const button = document.createElement('button');
+      button.type = 'button'; button.textContent = '📁 ' + name;
+      button.onclick = () => refreshList(location);
+      item.append(button);
+    } else {
+      const link = document.createElement('a');
+      link.textContent = name; link.href = fileUrl('/download', location); link.download = name;
+      item.append(link);
+    }
+    items.append(item);
+  }
+  el('files').replaceChildren(items);
+  folder = next;
+  el('path').textContent = '/' + folder.join('/');
+  el('empty').hidden = entries.length !== 0;
+}
+function setBusy(value) {
+  busy = value;
+  pick.disabled = send.disabled = refresh.disabled = value;
+  el('up').disabled = value || folder.length === 0;
+}
+async function refreshList(next = folder) {
+  if (busy) return;
+  setBusy(true);
+  try { await list(next); statusLine.textContent = ''; }
+  catch (err) { statusLine.textContent = err.message; }
+  finally { setBusy(false); }
+}
+function upload(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', fileUrl('/upload', [...folder, file.name]));
+    xhr.upload.onprogress = e => { if (e.lengthComputable) bar.value = e.loaded / (e.total || 1); };
+    xhr.onload = () => xhr.status === 201 ? resolve() : reject(Error(xhr.responseText || 'Ошибка загрузки'));
+    xhr.onerror = () => reject(Error('Связь прервалась'));
+    xhr.send(file);
+  });
+}
+el('form').onsubmit = async e => {
+  e.preventDefault();
+  if (busy) return;
+  const selected = Array.from(pick.files), errors = [];
+  setBusy(true); bar.hidden = false;
+  for (const file of selected) {
+    bar.value = 0; statusLine.textContent = 'Загрузка · ' + file.name;
+    try { await upload(file); } catch (err) { errors.push(file.name + ' — ' + err.message); }
+  }
+  try { await list(); } catch (err) { errors.push(err.message); }
+  statusLine.textContent = errors.length ? errors.join(' · ') : 'Загрузка завершена.';
+  pick.value = ''; bar.hidden = true; setBusy(false);
+};
+refresh.onclick = () => refreshList();
+el('up').onclick = () => refreshList(folder.slice(0, -1));
+refreshList();
+</script></html>
