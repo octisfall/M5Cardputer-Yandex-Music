@@ -61,6 +61,9 @@ constexpr Theme Themes[] = {
 };
 constexpr Theme MusicTheme{nullptr, 0x101010, 0x242420, MusicLogoYellow, 0xC9C565, MusicLogoYellow, 0xF33E50};
 constexpr Theme WaveTheme{nullptr, 0x180E2B, 0x2E1850, 0xF5E9FF, 0xCFB7E8, 0xCE94FF, 0xFF769F};
+
+// Playing a downloaded track switches the player to a red skin.
+constexpr Theme CachedMusicTheme{nullptr, 0x140A0C, 0x2A1418, 0xFFB4BA, 0xDFA2A8, 0xF33E50, 0xFF9FA8};
 constexpr size_t ThemeCount = sizeof(Themes) / sizeof(Themes[0]);
 
 struct WavHeader {
@@ -165,6 +168,7 @@ bool textFollowUp = false;
 LikedTrack currentTrack;
 enum class MusicView { Player, Library, SearchInput, SearchResults, OfflineList, CacheSettings, Equalizer, TokenInput };
 MusicView musicView = MusicView::Player;
+bool musicKeyHints = false;
 MusicView cacheBackView = MusicView::Player;
 bool offlineMode = false;
 bool waveMode = false;
@@ -295,7 +299,13 @@ struct ScreenRegion {
 ScreenRegion dirtyRegion{};
 
 const Theme& activeTheme() {
-    return page == Page::Music ? (waveMode ? WaveTheme : MusicTheme) : Themes[themeIndex];
+    if (page != Page::Music) {
+        return Themes[themeIndex];
+    }
+    if (waveMode) {
+        return WaveTheme;
+    }
+    return offlineMode && musicView == MusicView::Player ? CachedMusicTheme : MusicTheme;
 }
 
 const Theme& themeColors() {
@@ -1750,7 +1760,7 @@ void showMusicHome() {
     const auto& theme = themeColors();
     const int width = display.width();
     const String version = String("Standalone player ") + StandaloneVersion;
-    const String token = hasYandexToken() ? "Token: set" : "Token: not set (A to enter)";
+    const String token = hasYandexToken() ? "Token: set" : "Token: not set (S > Yandex token)";
     const String wifi = WiFi.status() == WL_CONNECTED ? "Wi-Fi: " + currentWifi : "Wi-Fi: offline";
     display.startWrite();
     display.drawBitmap(12, 27, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
@@ -2435,10 +2445,8 @@ String musicBytes(uint32_t bytes) {
 
 void drawCachedIcon(int x, int y, uint32_t color) {
     auto& display = *drawTarget;
-    display.fillCircle(x + 5, y + 5, 5, color);
-    const uint32_t ink = themeColors().panel;
-    display.drawLine(x + 2, y + 5, x + 4, y + 7, ink);
-    display.drawLine(x + 4, y + 7, x + 8, y + 3, ink);
+    display.drawLine(x, y + 4, x + 3, y + 7, color);
+    display.drawLine(x + 3, y + 7, x + 9, y + 1, color);
 }
 
 void drawMusicLabel(const String& title, int y, int width, float maxSize, uint32_t color) {
@@ -2464,137 +2472,151 @@ void drawMusicLabel(const String& title, int y, int width, float maxSize, uint32
     display.setTextSize(1);
 }
 
+int drawMusicTitle(const String& title, int y, int width, float maxSize, uint32_t color, bool cached) {
+    auto& display = *drawTarget;
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    const int measure = std::max(1, int(display.textWidth(title)));
+    display.setTextSize(std::max(1.0f, std::min(maxSize, float(width) / measure)));
+    const int iconSpace = cached ? 12 : 0;
+    String label = title;
+    if (display.textWidth(label) > width - iconSpace) {
+        do {
+            size_t end = label.length() - 1;
+            while (end && (uint8_t(label[end]) & 0xC0) == 0x80) {
+                --end;
+            }
+            label.remove(end);
+        } while (!label.isEmpty() && display.textWidth(label + "...") > width - iconSpace);
+        label += "...";
+    }
+    display.setTextColor(color);
+    display.drawString(label, 14, y);
+    const int endX = 14 + int(display.textWidth(label));
+    display.setFont(&fonts::Font0);
+    display.setTextSize(1);
+    return endX;
+}
+
+bool musicLoadingNow() {
+    return musicRequested && replyAudioState() == ReplyAudioState::Loading;
+}
+
+void drawMusicLoadingDots() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const uint32_t phase = millis() / 300;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t color = ((phase + i) % 3) == 0 ? theme.accent : theme.text;
+        display.fillCircle(16 + i * 10, 65, 2, color);
+    }
+    invalidate(14, 63, 32, 6);
+}
+
 void drawMusicProgress() {
     auto& display = *drawTarget;
     const auto& theme = themeColors();
-    const int right = display.width() - 34;
-    const int barWidth = right - 14;
+    const int left = 8;
+    const int right = display.width() - 8;
+    const int y = 104;
+    static int lastKnobX = -1;
+    if (lastKnobX >= 0) {
+        display.fillCircle(lastKnobX, y + 1, 4, theme.background);
+    }
+    display.fillRect(left, y, right - left, 3, theme.panel);
     const uint32_t duration = musicProgressVisible ? musicDurationMs() : 0;
     const uint32_t elapsed = musicProgressVisible ? musicElapsedMs() : 0;
-    display.fillRect(13, 88, right - 12, 16, theme.panel);
-    display.fillRoundRect(14, 89, barWidth, 4, 2, theme.text);
+    int played = 0;
     if (duration) {
-        const int played = uint64_t(std::min(elapsed, duration)) * barWidth / duration;
-        if (played) {
-            display.fillRoundRect(14, 89, played, 4, 2, theme.accent);
-        }
+        played = int(uint64_t(std::min(elapsed, duration)) * (right - left) / duration);
     }
-    const String position = musicTime(elapsed);
-    const String total = duration ? musicTime(duration) : "--:--";
-    drawText(position.c_str(), 14, 95, 42, 1, theme.text);
-    drawText(total.c_str(), right - total.length() * 6, 95, 38, 1, theme.text);
-    String skipped;
-    if (!*musicNotice && musicSkipped) {
-        skipped = String("Skipped ") + musicSkipped + (musicSkipped == 1 ? " track" : " tracks");
+    if (played > 0) {
+        display.fillRect(left, y, played, 3, theme.accent);
     }
-    drawText(*musicNotice ? musicNotice : skipped.c_str(), 50, 95, right - 89, 1, theme.accent);
-    invalidate(13, 88, right - 12, 16);
-}
-
-void drawMusicTransfer() {
-    auto& display = *drawTarget;
-    const auto& theme = themeColors();
-    const int right = display.width() - 17;
-    const int left = right - 63;
-    display.fillRect(left, 105, right - left, 22, theme.panel);
-    if (*musicError) {
-        invalidate(left, 105, right - left, 22);
-        return;
-    }
-    const uint32_t cached = cachedMusicBytes(currentTrack.id);
-    const auto transfer = musicProgressVisible ? musicTransfer() : MusicTransfer{};
-    const bool complete = cached && (offlineMode || !musicRequested
-        || (transfer.bytes == cached && transfer.total == cached));
-    String size;
-    String status;
-    if (complete) {
-        size = musicBytes(cached);
-    } else if (!offlineMode && (transfer.bytes || transfer.total)) {
-        size = musicBytes(transfer.bytes);
-        if (transfer.total) {
-            size = String(transfer.bytes / 1000000.0, 1) + "/" + musicBytes(transfer.total);
-            if (transfer.total < 1000000) {
-                size = String(transfer.bytes / 1000) + "/" + musicBytes(transfer.total);
-            }
-            status = String(uint64_t(transfer.bytes) * 100 / transfer.total) + "%";
-        }
-        if (transfer.cacheFailed) {
-            status += " SD!";
-        }
-    }
-    if (currentTrack.bitrate) {
-        if (!status.isEmpty()) {
-            status += " ";
-        }
-        status += String(currentTrack.bitrate) + "k";
-    }
-
-    display.setFont(&fonts::TomThumb);
-    display.setTextSize(1);
-    display.setTextColor(theme.text);
-    const int sizeWidth = display.textWidth(size);
-    if (cached) {
-        drawCachedIcon(right - sizeWidth - 13, 105, theme.accent);
-    }
-    display.drawString(size, right - sizeWidth, 108);
-    display.drawString(status, right - display.textWidth(status), 118);
-    display.setFont(&fonts::Font0);
-    invalidate(left, 105, right - left, 22);
-}
-
-void drawMusicTransport() {
-    auto& display = *drawTarget;
-    const auto& theme = themeColors();
-    const int center = (display.width() - 22) / 2;
-    const int y = *musicError ? 111 : 116;
-    const int left = center - 42;
-    const int right = center + 42;
-    display.fillTriangle(left - 4, y, left + 5, y - 5, left + 5, y + 5, theme.accent);
-    display.drawFastVLine(left - 7, y - 5, 11, theme.accent);
-    display.fillTriangle(right + 4, y, right - 5, y - 5, right - 5, y + 5, theme.accent);
-    display.drawFastVLine(right + 7, y - 5, 11, theme.accent);
-    display.fillCircle(center, y, 10, theme.accent);
-    if (musicRequested && !musicPaused) {
-        display.fillRect(center - 4, y - 5, 3, 11, theme.background);
-        display.fillRect(center + 2, y - 5, 3, 11, theme.background);
-    } else {
-        display.fillTriangle(center - 3, y - 5, center - 3, y + 5, center + 5, y, theme.background);
-    }
-}
-
-void drawMusicReaction() {
-    auto& display = *drawTarget;
-    const auto& theme = themeColors();
-    const auto reaction = currentTrack.reaction;
-    const bool enabled = !currentTrack.id.isEmpty() && pendingReactionTrack.isEmpty()
-        && reaction != TrackReaction::Unknown;
-    const uint32_t color = !enabled ? theme.text
-        : (reaction == TrackReaction::Dislike ? theme.signal : theme.accent);
-    constexpr uint16_t Outline[] = {0x18C, 0x252, 0x421, 0x401, 0x202, 0x104, 0x088, 0x050, 0x020};
-    constexpr uint16_t Filled[] = {0x18C, 0x3DE, 0x7FF, 0x7FF, 0x3FE, 0x1FC, 0x0F8, 0x070, 0x020};
-    const auto& mask = reaction == TrackReaction::Like ? Filled : Outline;
-    const int y = *musicError ? 107 : 112;
-    for (size_t row = 0; row < 9; ++row) {
-        for (int x = 0; x < 11; ++x) {
-            if (mask[row] & (1 << x)) {
-                display.drawPixel(15 + x, y + row, color);
-            }
-        }
-    }
-    if (reaction == TrackReaction::Dislike) {
-        display.drawLine(14, y + 9, 26, y - 1, theme.panel);
-        display.drawLine(14, y + 10, 26, y, color);
-    }
-    drawText("R", 30, y + 1, 8, 1, color);
+    lastKnobX = left + played;
+    display.fillCircle(lastKnobX, y + 1, 3, theme.accent);
+    invalidate(left - 5, y - 4, right - left + 11, 9);
 }
 
 void drawMusicVolume() {
     auto& display = *drawTarget;
     const auto& theme = themeColors();
-    const int x = display.width() - 12;
-    display.fillRect(x - 3, 52, 7, 70, theme.panel);
-    drawLevelDots(x, 118, 0, -7, volumeLevel, theme.accent);
-    invalidate(x - 3, 52, 7, 70);
+    const int x = display.width() - 14;
+    constexpr int Bottom = 94;
+    constexpr int MaxHeight = 40;
+    constexpr int MinHeight = 6;
+    display.fillRect(x - 3, Bottom - MaxHeight - 5, 13, MaxHeight + 9, theme.panel);
+    if (musicKeyHints) {
+        drawText(";", x - 1, Bottom - MaxHeight + 2, 12, 1, theme.accent);
+        drawText(".", x, Bottom - 12, 12, 1, theme.accent);
+        invalidate(x - 3, Bottom - MaxHeight - 5, 13, MaxHeight + 9);
+        return;
+    }
+    const int level = std::max(0, std::min(10, int(volumeLevel)));
+    const int height = level ? MinHeight + (MaxHeight - MinHeight) * level / 10 : 0;
+    if (height > 0) {
+        display.fillRoundRect(x, Bottom - height, 7, height, std::min(3, height / 2), theme.accent);
+    }
+    invalidate(x - 3, Bottom - MaxHeight - 5, 13, MaxHeight + 9);
+}
+
+void drawMusicPlayerBar() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    const int width = display.width();
+    display.fillRoundRect(0, 101, width, 135 - 101, 8, theme.background);
+
+    const int by = 118;
+    if (musicKeyHints) {
+        drawText(",", 82, 114, 20, 1, theme.text);
+        drawText("/", 152, 114, 20, 1, theme.text);
+        drawText("R", 18, 114, 20, 1, theme.text);
+        drawText("r", 215, 114, 20, 1, theme.text);
+        display.drawFastHLine(116, 118, 8, theme.text);
+        display.drawLine(116, 118, 119, 115, theme.text);
+        display.drawLine(116, 118, 119, 121, theme.text);
+        drawMusicProgress();
+        return;
+    }
+    display.fillRect(76, by - 6, 2, 12, theme.text);
+    display.fillTriangle(92, by - 6, 92, by + 6, 81, by, theme.text);
+    display.fillCircle(120, by, 8, theme.accent);
+    if (musicRequested && !musicPaused) {
+        display.fillRect(116, by - 4, 3, 8, theme.background);
+        display.fillRect(121, by - 4, 3, 8, theme.background);
+    } else {
+        display.fillTriangle(117, by - 4, 117, by + 4, 124, by, theme.background);
+    }
+    display.fillTriangle(148, by - 6, 148, by + 6, 159, by, theme.text);
+    display.fillRect(162, by - 6, 2, 12, theme.text);
+
+    const auto reaction = currentTrack.reaction;
+    const bool enabled = !currentTrack.id.isEmpty() && pendingReactionTrack.isEmpty()
+        && reaction != TrackReaction::Unknown;
+    constexpr uint16_t Outline[] = {0x18C, 0x252, 0x421, 0x401, 0x202, 0x104, 0x088, 0x050, 0x020};
+    constexpr uint16_t Filled[] = {0x18C, 0x3DE, 0x7FF, 0x7FF, 0x3FE, 0x1FC, 0x0F8, 0x070, 0x020};
+    const uint32_t dislikeColor = enabled && reaction == TrackReaction::Dislike
+        ? theme.signal : theme.text;
+    for (size_t row = 0; row < 9; ++row) {
+        for (int x = 0; x < 11; ++x) {
+            if (Outline[row] & (1 << x)) {
+                display.drawPixel(16 + x, 114 + row, dislikeColor);
+            }
+        }
+    }
+    display.drawLine(15, 123, 28, 113, theme.background);
+    display.drawLine(15, 122, 28, 112, theme.text);
+    const uint32_t likeColor = enabled && reaction == TrackReaction::Like
+        ? theme.accent : theme.text;
+    const auto& likeMask = reaction == TrackReaction::Like ? Filled : Outline;
+    for (size_t row = 0; row < 9; ++row) {
+        for (int x = 0; x < 11; ++x) {
+            if (likeMask[row] & (1 << x)) {
+                display.drawPixel(213 + x, 114 + row, likeColor);
+            }
+        }
+    }
+    drawMusicProgress();
 }
 
 void showMusic() {
@@ -2609,39 +2631,67 @@ void showMusic() {
     const char* visibleError = listView ? browseError : musicError;
     pageFrame(nullptr);
     display.startWrite();
-    display.drawBitmap(12, 19, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
-    const int qualityX = width - 35;
-    const int likesX = qualityX - 28;
-    const int searchX = likesX - 28;
-    const int settingsX = searchX - 28;
-    const int cachedX = settingsX - 28;
-    drawText("W", 52, 25, 9, 1, waveMode ? theme.heading : theme.accent);
-    display.drawLine(64, 30, 68, 26, theme.accent);
-    display.drawLine(68, 26, 72, 30, theme.accent);
-    display.drawLine(72, 30, 76, 26, theme.accent);
-    drawText("C", cachedX, 25, 7, 1, theme.accent);
-    display.drawFastVLine(cachedX + 14, 23, 6, theme.accent);
-    display.drawLine(cachedX + 11, 26, cachedX + 14, 29, theme.accent);
-    display.drawLine(cachedX + 14, 29, cachedX + 17, 26, theme.accent);
-    display.drawFastHLine(cachedX + 10, 32, 9, theme.accent);
-    drawText("S", settingsX, 25, 7, 1, theme.accent);
-    for (int i = 0; i < 3; ++i) {
-        display.drawFastHLine(settingsX + 10, 24 + i * 4, 11, theme.accent);
-        display.drawFastVLine(settingsX + 12 + (i % 2) * 5, 23 + i * 4, 3, theme.accent);
+    display.drawBitmap(8, 19, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
+    static constexpr struct { int x; int w; } TopBadges[] = {
+        {44, 26}, {74, 24}, {102, 24}, {130, 24}, {158, 28}, {190, 22}, {216, 20}};
+    for (const auto& badge : TopBadges) {
+        display.fillRoundRect(badge.x, 21, badge.w, 15, 3, theme.background);
     }
-    drawText("F", searchX, 25, 7, 1, theme.accent);
-    display.drawCircle(searchX + 14, 26, 3, theme.accent);
-    display.drawLine(searchX + 16, 28, searchX + 20, 32, theme.accent);
-    drawText("L", likesX, 25, 7, 1, theme.accent);
-    const int heart = likesX + 15;
-    display.fillCircle(heart - 3, 26, 3, theme.signal);
-    display.fillCircle(heart + 3, 26, 3, theme.signal);
-    display.fillTriangle(heart - 6, 27, heart + 6, 27, heart, 33, theme.signal);
-    drawText("Q", qualityX, 25, 7, 1, theme.accent);
-    for (int i = 0; i < 3; ++i) {
-        const int height = 4 + i * 3;
-        display.fillRect(qualityX + 10 + i * 4, 33 - height, 3, height,
-                         i <= musicQuality ? theme.accent : theme.text);
+    const uint32_t waveInk = waveMode ? theme.signal : theme.accent;
+    const uint32_t downloadInk = musicView == MusicView::OfflineList ? theme.signal : theme.accent;
+    const uint32_t searchInk = musicView == MusicView::SearchResults || musicView == MusicView::SearchInput
+        ? theme.signal : theme.accent;
+    const uint32_t likesInk = musicView == MusicView::Library ? theme.signal : theme.accent;
+    const uint32_t settingsInk = musicView == MusicView::CacheSettings ? theme.signal : theme.accent;
+    if (musicKeyHints) {
+        static constexpr struct { const char* key; int x; } HintKeys[] = {
+            {"W", 55}, {"C", 84}, {"F", 112}, {"L", 140}, {"Q", 170}, {"S", 199}};
+        for (const auto& hint : HintKeys) {
+            drawText(hint.key, hint.x, 26, 10, 1, theme.accent);
+        }
+    } else {
+        constexpr int Heights[] = {4, 9, 12, 9, 4};
+        for (int i = 0; i < 5; ++i) {
+            const int height = Heights[i];
+            display.fillRect(51 + i * 3, 28 - height / 2, 1, height, waveInk);
+        }
+        display.drawFastVLine(86, 22, 7, downloadInk);
+        display.drawLine(82, 26, 86, 30, downloadInk);
+        display.drawLine(90, 26, 86, 30, downloadInk);
+        display.drawFastHLine(81, 33, 11, downloadInk);
+        display.drawFastVLine(81, 31, 3, downloadInk);
+        display.drawFastVLine(91, 31, 3, downloadInk);
+        display.drawCircle(113, 26, 4, searchInk);
+        display.drawLine(116, 29, 120, 33, searchInk);
+        display.fillCircle(139, 25, 3, likesInk);
+        display.fillCircle(145, 25, 3, likesInk);
+        display.fillTriangle(136, 26, 148, 26, 142, 32, likesInk);
+        static const char* qualityLabels[] = {"128", "192", "320"};
+        const String qualityLabel = String(qualityLabels[musicQuality]) + "k";
+        display.setFont(&fonts::TomThumb);
+        display.setTextSize(1);
+        display.setTextColor(theme.accent);
+        display.drawString(qualityLabel, 164, 23);
+        display.setFont(&fonts::Font0);
+        for (int i = 0; i < 3; ++i) {
+            const int cx = 166 + i * 6;
+            if (i == musicQuality) {
+                display.fillCircle(cx, 32, 1, theme.accent);
+            } else {
+                display.drawCircle(cx, 32, 1, theme.text);
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            display.drawFastHLine(193, 23 + i * 4, 17, settingsInk);
+        }
+        display.drawFastVLine(200, 21, 4, settingsInk);
+        display.drawFastVLine(206, 25, 4, settingsInk);
+        display.drawFastVLine(196, 29, 4, settingsInk);
+    }
+    if (musicKeyHints) {
+        drawText("I", 224, 26, 10, 1, theme.accent);
+    } else {
+        drawText("i?", 220, 25, 16, 1, theme.accent);
     }
     if (musicView == MusicView::TokenInput) {
         drawText("Yandex Music token", 14, 49, width - 28, 1, theme.text);
@@ -2658,31 +2708,37 @@ void showMusic() {
         const String limit = musicCacheUnits ? String(musicCacheUnits / 2)
             + (musicCacheUnits % 2 ? ".5 GB" : " GB") : String("Off");
         drawText("Settings", 14, 49, width - 28, 1, theme.text);
-        for (int row = 0; row < 2; ++row) {
-            const int y = 65 + row * 21;
+        for (int row = 0; row < 3; ++row) {
+            const int y = 63 + row * 17;
             if (musicSettingsSelection == row) {
-                display.fillRoundRect(10, y - 4, width - 20, 19, 4, theme.background);
-                display.fillRect(10, y, 2, 11, theme.accent);
+                display.fillRoundRect(10, y - 3, width - 20, 15, 4, theme.background);
+                display.fillRect(10, y, 2, 9, theme.accent);
             }
             if (row == 0) {
                 drawText("Cache size", 16, y, 92, 1, theme.heading);
                 const String choice = "< " + limit + " >";
                 drawText(choice.c_str(), width - 78, y, 65, 1, theme.accent);
-            } else {
+            } else if (row == 1) {
                 drawText("Equalizer", 16, y, 92, 1, theme.heading);
                 bool flat = true;
                 for (int8_t gain : musicEq) {
                     flat = flat && gain == 0;
                 }
                 drawText(flat ? "Flat" : "Custom", width - 66, y, 56, 1, theme.accent);
+            } else {
+                drawText("Yandex token", 16, y, 100, 1, theme.heading);
+                drawText(hasYandexToken() ? "Set" : "Empty",
+                         width - 52, y, 42, 1, theme.accent);
             }
         }
         if (cacheClearArmed) {
             drawText("Enter again to delete cache", 14, 113, width - 28, 1, theme.accent);
         } else if (musicSettingsSelection == 0) {
             drawText("Arrows: size, Enter: clear cache", 14, 113, width - 28, 1, theme.text);
-        } else {
+        } else if (musicSettingsSelection == 1) {
             drawText("Enter: open equalizer", 14, 113, width - 28, 1, theme.accent);
+        } else {
+            drawText("Enter: edit token", 14, 113, width - 28, 1, theme.accent);
         }
     } else if (musicView == MusicView::Equalizer) {
         drawText("Equalizer", 12, 47, width - 24, 1, theme.heading);
@@ -2755,17 +2811,27 @@ void showMusic() {
             drawText(pages.c_str(), width - 63, 120, 51, 1, theme.accent);
         }
     } else {
-        if (waveMode) {
-            drawText("Моя волна", 52, 36, width - 113, 1, theme.heading);
-        } else if (offlineMode) {
-            drawText("Offline", 52, 39, width - 123, 1, theme.text);
+        if (musicLoadingNow()) {
+            drawMusicLoadingDots();
+        } else {
+            if (waveMode) {
+                drawText("Моя волна", 52, 39, width - 113, 1, theme.heading);
+            } else if (offlineMode) {
+                drawText("offline", 52, 39, width - 123, 1, theme.text);
+            }
+            const bool cached = cachedMusicBytes(currentTrack.id) > 0;
+            const int titleEnd = drawMusicTitle(currentTrack.title, 55, width - 47, 1.65f,
+                                                theme.heading, cached);
+            if (cached) {
+                drawCachedIcon(titleEnd + 4, 60, theme.accent);
+            }
+            if (*musicNotice) {
+                drawText(musicNotice, 14, 82, width - 47, 1, theme.accent);
+            } else {
+                drawMusicLabel(currentTrack.artist, 80, width - 47, 1.2f, theme.text);
+            }
         }
-        drawMusicLabel(currentTrack.title, 51, width - 47, 1.65f, theme.heading);
-        drawMusicLabel(currentTrack.artist, 72, width - 47, 1.2f, theme.text);
-        drawMusicProgress();
-        drawMusicTransport();
-        drawMusicReaction();
-        drawMusicTransfer();
+        drawMusicPlayerBar();
         drawMusicVolume();
     }
     if (*visibleError && musicView != MusicView::CacheSettings && musicView != MusicView::SearchInput
@@ -2825,7 +2891,7 @@ void startMusic(int index, uint32_t resumeMs = 0, const String& selectedId = Str
             musicPaused = false;
             musicResumeMs = resumeMs;
             shownMusicState = ReplyAudioState::Loading;
-            musicNotice = "Loading...";
+            musicNotice = "";
         }
     }
     showMusic();
@@ -3066,8 +3132,8 @@ const char* musicErrorNotice() {
     case MusicFault::None: break;
     }
     switch (likedTrackStatus()) {
-    case 401: return "A: replace Yandex token";
-    case 403: return "A: replace Yandex token";
+    case 401: return "S > Yandex token";
+    case 403: return "S > Yandex token";
     case 404: return "Track unavailable";
     case 409: return "Track unavailable";
     case 422: return "No liked tracks";
@@ -3098,7 +3164,7 @@ void updateMusicReaction() {
             return;
         }
         musicError = result.status == 401 || result.status == 403
-            ? "A: check Yandex token" : "Could not save reaction";
+            ? "S > Yandex token" : "Could not save reaction";
     } else {
         currentTrack.reaction = result.reaction;
         if (!readOnly) {
@@ -3123,7 +3189,7 @@ void toggleMusicReaction(bool dislike) {
     const TrackReaction reaction = dislike ? TrackReaction::Dislike : TrackReaction::Like;
     const bool remove = currentTrack.reaction == reaction;
     if (!hasYandexToken()) {
-        musicError = "A: set Yandex token";
+        musicError = "S > Yandex token";
     } else if (WiFi.status() != WL_CONNECTED) {
         musicError = "Connect to Wi-Fi";
     } else if (requestMusicReaction(currentTrack.id, reaction, remove)) {
@@ -3172,7 +3238,7 @@ void updateMusic() {
                 : (musicList.total == 0 ? "No liked tracks" : "No tracks on this page"));
         } else if (browseStatus != 200) {
             switch (browseStatus) {
-            case 401: case 403: browseError = "A: replace Yandex token"; break;
+            case 401: case 403: browseError = "S > Yandex token"; break;
             case 507: browseError = "Could not read microSD"; break;
             case 503: browseError = "Music service unavailable"; break;
             default: browseError = "Could not load list. Try again"; break;
@@ -3198,6 +3264,13 @@ void updateMusic() {
         && musicQueue.empty() && !pendingReactionTrack.isEmpty() && pendingReactionTrack == currentTrack.id) {
         return;
     }
+    if (musicLoadingNow() && page == Page::Music && musicView == MusicView::Player) {
+        static uint32_t lastLoadingDots = 0;
+        if (millis() - lastLoadingDots >= 300) {
+            lastLoadingDots = millis();
+            drawMusicLoadingDots();
+        }
+    }
     if (state == shownMusicState) {
         if (page == Page::Music && state == ReplyAudioState::Playing && musicView == MusicView::Player
             && millis() - lastMusicTick >= 500) {
@@ -3208,7 +3281,6 @@ void updateMusic() {
                 showMusic();
             }
             drawMusicProgress();
-            drawMusicTransfer();
         }
         return;
     }
@@ -3262,7 +3334,8 @@ void updateMusic() {
             return;
         }
         const int next = musicCursor + (trackRemovedFromLikes ? 0 : 1);
-        if (state == ReplyAudioState::Finished && (waveMode || next < musicTrackCount())) {
+        const bool hasNext = waveMode || offlineMode || (!musicQueue.empty() && next < musicTrackCount());
+        if (state == ReplyAudioState::Finished && hasNext) {
             const uint32_t played = musicElapsedMs();
             startMusic(waveMode ? 0 : next, 0, String(), false, WaveAction::Finished, played);
             return;
@@ -3286,7 +3359,7 @@ void updateMusic() {
             }
             const int status = likedTrackStatus();
             const bool trackFault = fault == MusicFault::Decoder || status == 404 || status == 409 || status == 507;
-            if (trackFault && musicSkipped < MaxMusicSkips && (waveMode || next < musicTrackCount())) {
+            if (trackFault && musicSkipped < MaxMusicSkips && (waveMode || offlineMode || !musicQueue.empty())) {
                 ++musicSkipped;
                 startMusic(waveMode ? 0 : next, 0, String(), true, WaveAction::Skip, musicElapsedMs());
                 return;
@@ -3352,7 +3425,8 @@ void handleMusicKeys() {
         if (keys.enter) {
             if (saveYandexToken(yandexTokenInput)) {
                 yandexTokenInput = "";
-                musicView = MusicView::Player;
+                musicView = MusicView::CacheSettings;
+                musicSettingsSelection = 2;
             } else {
                 musicError = "Check token";
             }
@@ -3401,11 +3475,12 @@ void handleMusicKeys() {
         showScreen(0);
         return;
     }
-    if (keyboard.isKeyPressed('a')) {
-        clearMusicBrowse();
-        yandexTokenInput = "";
-        musicError = "";
-        musicView = MusicView::TokenInput;
+    static bool hintKeyWasDown = false;
+    const bool hintDown = keyboard.isKeyPressed('i');
+    const bool hintPressed = hintDown && !hintKeyWasDown;
+    hintKeyWasDown = hintDown;
+    if (hintPressed) {
+        musicKeyHints = !musicKeyHints;
         showMusic();
         return;
     }
@@ -3445,7 +3520,9 @@ void handleMusicKeys() {
         }
         if (keyboard.isKeyPressed(';') || keyboard.isKeyPressed('.')) {
             cacheClearArmed = false;
-            musicSettingsSelection = keyboard.isKeyPressed(';') ? 0 : 1;
+            musicSettingsSelection = keyboard.isKeyPressed(';')
+                ? std::max(0, musicSettingsSelection - 1)
+                : std::min(2, musicSettingsSelection + 1);
             showMusic();
             return;
         }
@@ -3463,6 +3540,13 @@ void handleMusicKeys() {
             setMusicCacheSize(musicCacheUnits);
             showMusic();
         } else if (keyboard.keysState().enter) {
+            if (musicSettingsSelection == 2) {
+                yandexTokenInput = "";
+                musicError = "";
+                musicView = MusicView::TokenInput;
+                showMusic();
+                return;
+            }
             if (musicSettingsSelection == 1) {
                 musicView = MusicView::Equalizer;
                 showMusic();
@@ -3491,6 +3575,8 @@ void handleMusicKeys() {
         return;
     }
     if (keyboard.isKeyPressed('c')) {
+        waveMode = false;
+        waveNeedsStart = false;
         if (musicView == MusicView::OfflineList) {
             leaveOfflineMusic();
         } else {
@@ -3499,10 +3585,14 @@ void handleMusicKeys() {
         return;
     }
     if (keyboard.isKeyPressed('f')) {
+        waveMode = false;
+        waveNeedsStart = false;
         clearMusicBrowse();
         musicView = MusicView::SearchInput;
         showMusic();
     } else if (keyboard.isKeyPressed('l')) {
+        waveMode = false;
+        waveNeedsStart = false;
         musicView = MusicView::Library;
         beginMusicBrowse(0);
     } else if (keyboard.isKeyPressed('q')) {
@@ -4064,12 +4154,10 @@ void handleUiKeys(bool backButton) {
             exitToLauncher();
         } else if (keyboard.isKeyPressed('w')) {
             openWifi();
-        } else if (keyboard.isKeyPressed('a')) {
+        } else if (keyboard.isKeyPressed('s')) {
             page = Page::Music;
-            clearMusicBrowse();
-            yandexTokenInput = "";
-            musicError = "";
-            musicView = MusicView::TokenInput;
+            cacheBackView = MusicView::Player;
+            musicView = MusicView::CacheSettings;
             showMusic();
         }
         break;
