@@ -124,6 +124,17 @@ bool beginApiRequest(WiFiClientSecure& client, HTTPClient& http, const String& p
     return true;
 }
 
+class YandexResponseClient : public WiFiClientSecure {
+public:
+    int read() override {
+        const int byte = WiFiClientSecure::read();
+        if (byte < 0) {
+            delay(1);
+        }
+        return byte;
+    }
+};
+
 int getJsonWithClient(const String& path, const JsonDocument& filter,
                       JsonDocument& result, const String& form, bool json, uint32_t* retryAt = nullptr) {
     int status = 502;
@@ -132,7 +143,7 @@ int getJsonWithClient(const String& path, const JsonDocument& filter,
         if (browseDeadline && remaining < 400) {
             break;
         }
-        WiFiClientSecure client;
+        YandexResponseClient client;
         HTTPClient http;
         const unsigned timeout = browseDeadline ? std::min<int32_t>(remaining, 5000) : 0;
         if (!beginApiRequest(client, http, path, timeout)) {
@@ -149,6 +160,8 @@ int getJsonWithClient(const String& path, const JsonDocument& filter,
             status = http.POST(form);
         }
         if (status == 200) {
+            // Stream's timeout applies to readBytes() independently of the socket.
+            client.Stream::setTimeout(timeout ? timeout : 3500);
             const auto error = deserializeJson(result, http.getStream(), DeserializationOption::Filter(filter));
             if (!error) {
                 return 200;
