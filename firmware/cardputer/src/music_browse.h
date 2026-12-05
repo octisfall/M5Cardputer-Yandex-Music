@@ -3,7 +3,7 @@
 #include "yandex_music.h"
 #include <mutex>
 
-enum class MusicBrowseMode { None, Likes, Search, Offline, Reaction };
+enum class MusicBrowseMode { None, Likes, Search, Offline, Reaction, LikesArtists, SearchArtists, ArtistTracks };
 
 uint32_t requestMusicBrowse(MusicBrowseMode mode, const String& query, int offset);
 void cancelMusicBrowse();

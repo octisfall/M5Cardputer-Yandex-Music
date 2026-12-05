@@ -89,6 +89,4 @@ bool replyAudioCancelled() { return g_cancel; }
 
 ## Screen renders
 
-`docs/screens.png` shows the standalone firmware at 240×135 with four states: liked tracks,
-online playback, My Wave and offline playback. My Wave uses the purple theme, and playback
-from the offline library uses the red theme. The 34×34 logo comes from `music_logo.h`.
+`docs/screens.png` combines six 240×135 renders from the standalone firmware with sample data. It shows online playback, liked tracks, My Wave (purple), offline playback (red), Cyrillic search input and artist results. The gray part of the playback bar shows the downloaded portion of the track.

@@ -38,6 +38,17 @@ void Mp3Stream::prepare(Mp3Source& input, uint32_t startMs) {
     resumeMs = startMs;
 }
 
+bool Mp3Stream::seek(uint32_t positionMs, uint32_t durationMs) {
+    uint32_t skipMs = 0;
+    if (!source->seek(positionMs, durationMs, skipMs)) {
+        return false;
+    }
+    new (decoder.get()) Decoder;
+    resumeMs = skipMs;
+    received = 0;
+    return true;
+}
+
 uint32_t Mp3Stream::rate() const {
     return decoder ? decoder->rate : 0;
 }

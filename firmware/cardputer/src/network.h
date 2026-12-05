@@ -2,7 +2,10 @@
 
 #include <Arduino.h>
 
-enum class ConnectionState { Offline, Online, Sending, Waiting, Transcript, Reply, ReplyError };
+enum class ConnectionState { Offline, Online, Sending, Waiting, Transcript, Reply, ReplyError, VoiceReady, VoiceError };
+
+constexpr char VoiceWavSuffix[] = ".voice.wav";
+constexpr char SentVoiceWavSuffix[] = ".sent.voice.wav";
 
 struct NetworkEvent {
     ConnectionState state;

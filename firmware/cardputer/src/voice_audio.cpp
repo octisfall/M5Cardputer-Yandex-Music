@@ -23,8 +23,10 @@
 namespace {
 
 constexpr char TtsUrl[] = "https://example.invalid/cardputer/v1/tts/";
+constexpr char LiveVoiceUrl[] = "https://example.invalid/cardputer/v1/voice";
 constexpr uint32_t ReadTimeoutMs = 5000;
 constexpr size_t ChunkSamples = 1536;
+constexpr size_t LiveVoiceChunkSamples = 3072;
 constexpr size_t MusicChunkSamples = 2048;
 constexpr size_t MeterSteps = 3;
 constexpr uint8_t Channel = 0;
@@ -32,6 +34,12 @@ std::atomic<ReplyAudioState> state{ReplyAudioState::Idle};
 std::atomic<bool> cancelled{false};
 std::atomic<uint8_t> level{0};
 char requestedId[17];
+std::unique_ptr<uint8_t[]> liveRecording;
+size_t liveRecordingSize = 0;
+std::atomic<int> liveLastResult{-1};
+std::atomic<uint32_t> liveLastGapCount{0};
+std::atomic<uint32_t> liveLastMaxGap{0};
+std::atomic<bool> liveLastFullyBuffered{false};
 int requestedTrack = -1;
 bool requestedOffline = false;
 uint8_t directQuality = 0;
@@ -50,9 +58,14 @@ std::atomic<uint32_t> musicElapsed{0};
 std::atomic<uint32_t> musicDuration{0};
 std::atomic<uint32_t> transferBytes{0};
 std::atomic<uint32_t> transferTotal{0};
+std::atomic<uint32_t> transferTagBytes{0};
 std::atomic<bool> transferCacheFailed{false};
 std::atomic<bool> musicPlaybackPaused{false};
 std::atomic<bool> musicWaitingForWifi{false};
+enum class SeekMode { Off, Cached, Download };
+std::atomic<SeekMode> musicSeekMode{SeekMode::Off};
+constexpr uint32_t NoMusicSeek = UINT32_MAX;
+std::atomic<uint32_t> musicSeekTarget{NoMusicSeek};
 
 bool readExact(WiFiClient& stream, uint8_t* bytes, size_t count) {
     uint32_t lastRead = millis();
@@ -160,6 +173,18 @@ uint32_t inputProgress(const Mp3Stream& input) {
     return input.receivedBytes();
 }
 
+bool seekAudio(WiFiClient&, uint32_t, uint32_t, PcmFormat&) {
+    return false;
+}
+
+bool seekAudio(MusicCacheFile& file, uint32_t position, uint32_t, PcmFormat& pcm) {
+    return file.seekPcm(position, pcm.rate, pcm.bytes);
+}
+
+bool seekAudio(Mp3Stream& stream, uint32_t position, uint32_t duration, PcmFormat&) {
+    return stream.seek(position, duration);
+}
+
 struct EqBand {
     float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
     float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
@@ -254,16 +279,98 @@ private:
     bool started = false;
 };
 
+class ReplyMp3Source : public Mp3Source {
+public:
+    bool begin(WiFiClient& response, int length) {
+        if (length <= 0) {
+            return false;
+        }
+        constexpr size_t FullReplyLimit = 48 * 1024;
+        constexpr size_t StreamingPrefill = 24 * 1024;
+        constexpr size_t MinimumPrefill = 8 * 1024;
+        constexpr size_t PlaybackReserve = 32 * 1024;
+        const size_t bytes = length;
+        const size_t freeHeap = ESP.getFreeHeap();
+        capacity = bytes <= FullReplyLimit && freeHeap >= bytes + PlaybackReserve
+            ? bytes : std::min(bytes, StreamingPrefill);
+        buffer.reset(new (std::nothrow) uint8_t[capacity]);
+        const size_t fallback = std::min(bytes, MinimumPrefill);
+        if (!buffer && fallback < capacity) {
+            capacity = fallback;
+            buffer.reset(new (std::nothrow) uint8_t[capacity]);
+        }
+        if (!buffer || !readExact(response, buffer.get(), capacity)) {
+            return false;
+        }
+        stream = &response;
+        buffered = capacity;
+        remaining = bytes - capacity;
+        return true;
+    }
+
+    bool fullyBuffered() const { return stream && remaining == 0; }
+
+    void pump() {
+        if (!remaining || buffered == capacity) {
+            return;
+        }
+        const int available = stream->available();
+        if (available <= 0) {
+            return;
+        }
+        const size_t end = (position + buffered) % capacity;
+        const size_t room = std::min(capacity - end, capacity - buffered);
+        const int count = stream->read(buffer.get() + end, std::min({room, remaining, size_t(available)}));
+        if (count > 0) {
+            buffered += count;
+            remaining -= count;
+        }
+    }
+
+    int read(uint8_t* dest, size_t size) override {
+        if (!buffered) {
+            pump();
+            if (!buffered) {
+                return !remaining ? -1 : (stream->connected() ? 0 : -2);
+            }
+        }
+        const size_t count = std::min({size, buffered, capacity - position});
+        memcpy(dest, buffer.get() + position, count);
+        position = (position + count) % capacity;
+        buffered -= count;
+        return count;
+    }
+
+private:
+    std::unique_ptr<uint8_t[]> buffer;
+    WiFiClient* stream = nullptr;
+    size_t capacity = 0;
+    size_t buffered = 0;
+    size_t position = 0;
+    size_t remaining = 0;
+};
+
+struct VoicePlaybackStats {
+    explicit VoicePlaybackStats(ReplyMp3Source& source) : source(source) {}
+    ReplyMp3Source& source;
+    uint32_t gaps = 0;
+    uint32_t longestGapMs = 0;
+};
+
 template <bool Streamed = false, class AudioInput>
-bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr, MusicDownload* download = nullptr) {
+bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
+               MusicDownload* download = nullptr, VoicePlaybackStats* voiceStats = nullptr) {
     auto& speaker = M5Cardputer.Speaker;
     const bool music = output != nullptr;
+    const size_t blockSamples = music ? MusicChunkSamples : (voiceStats ? LiveVoiceChunkSamples : ChunkSamples);
+    std::unique_ptr<int16_t[]> voiceBuffers(music ? nullptr : new (std::nothrow) int16_t[2 * blockSamples]);
+    if (!music && !voiceBuffers) {
+        return false;
+    }
     if (cancelled.load() || (!music && !speaker.begin())) {
         return false;
     }
-    int16_t voiceBuffers[Streamed ? 1 : 2 * ChunkSamples];
-    const size_t blockSamples = music ? MusicChunkSamples : ChunkSamples;
-    int16_t* pcmBuffers = music ? output->samples() : voiceBuffers;
+    int16_t* pcmBuffers = music ? output->samples() : voiceBuffers.get();
     uint8_t envelopes[2][MeterSteps]{};
     size_t sampleCounts[2]{};
     uint32_t sampleStarts[2]{};
@@ -274,13 +381,19 @@ bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
     uint32_t queued = 0;
     uint32_t playing = UINT32_MAX;
     uint32_t playingSince = 0;
+    uint32_t gapStarted = 0;
     uint32_t lastProgress = millis();
     uint32_t downloaded = inputProgress(stream);
     size_t filled = 0;
     bool ok = true;
     bool more = Streamed;
+    if (music && !download) {
+        musicSeekMode.store(SeekMode::Cached);
+    }
     while (!cancelled.load()) {
-        const size_t pending = speaker.isPlaying(Channel);
+        if (voiceStats) {
+            voiceStats->source.pump();
+        }
         const bool paused = music && musicPlaybackPaused.load();
         if (download) {
             // Waiting for the radio or loading a list is not a stall of the stream.
@@ -290,9 +403,32 @@ bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
             }
             transferBytes.store(download->received());
             transferTotal.store(download->total());
+            transferTagBytes.store(download->tagBytes());
             transferCacheFailed.store(download->cacheFailed());
+            musicSeekMode.store(download->canSeek() ? SeekMode::Download : SeekMode::Off);
         }
-        if (pending) {
+        uint32_t seek = music ? musicSeekTarget.load() : NoMusicSeek;
+        if (seek != NoMusicSeek) {
+            const uint32_t limit = musicSeekLimitMs();
+            const uint32_t target = std::min(seek, limit);
+            if (limit && seekAudio(stream, target, musicDuration.load(), pcm)) {
+                speaker.stop(Channel);
+                while (speaker.isPlaying(Channel) && !cancelled.load()) {
+                    delay(2);
+                }
+                musicStartMs = target;
+                musicElapsed.store(target);
+                queued = queuedSamples = filled = 0;
+                playing = UINT32_MAX;
+                downloaded = 0;
+                more = Streamed;
+                lastProgress = millis();
+            }
+            // Keep the requested position visible until the actual position has been updated.
+            musicSeekTarget.compare_exchange_strong(seek, NoMusicSeek);
+        }
+        const size_t pending = speaker.isPlaying(Channel);
+        if (pending && pending <= queued) {
             const uint32_t active = queued - pending;
             if (active != playing) {
                 playing = active;
@@ -302,11 +438,14 @@ bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
             const size_t elapsed = std::min<size_t>(sampleCounts[index], (millis() - playingSince) * pcm.rate / 1000);
             if (music) {
                 musicElapsed.store(musicStartMs + uint64_t(sampleStarts[index] + elapsed) * 1000 / pcm.rate);
-            } else {
+            } else if (sampleCounts[index]) {
                 const size_t step = std::min(MeterSteps - 1, elapsed * MeterSteps / sampleCounts[index]);
                 level.store(envelopes[index][step]);
             }
         } else {
+            if (voiceStats && queued && more && !gapStarted) {
+                gapStarted = millis();
+            }
             level.store(0);
             playing = UINT32_MAX;
             if (music) {
@@ -385,6 +524,14 @@ bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
                     break;
                 }
                 state.store(ReplyAudioState::Playing);
+                if (gapStarted) {
+                    const uint32_t gap = millis() - gapStarted;
+                    if (gap >= 12) {
+                        ++voiceStats->gaps;
+                        voiceStats->longestGapMs = std::max(voiceStats->longestGapMs, gap);
+                    }
+                    gapStarted = 0;
+                }
                 if (Streamed && !queued && download) {
                     Serial.printf("Direct MP3 playing at %u Hz\n", pcm.rate);
                 }
@@ -393,6 +540,9 @@ bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
                     pcm.bytes -= filled;
                 }
                 filled = 0;
+            }
+            if (voiceStats && got > 0) {
+                continue;
             }
         }
         if (millis() - lastProgress >= ReadTimeoutMs) {
@@ -408,6 +558,8 @@ bool streamPcm(AudioInput& stream, PcmFormat pcm, MusicOutput* output = nullptr,
         }
         delay(2);
     }
+    musicSeekMode.store(SeekMode::Off);
+    musicSeekTarget.store(NoMusicSeek);
     musicWaitingForWifi.store(false);
 
     if (ok && !cancelled.load()) {
@@ -432,11 +584,15 @@ public:
         const int count = file.read(dest, size);
         return count ? count : -1;
     }
+    bool seek(uint32_t positionMs, uint32_t durationMs, uint32_t& skipMs) override {
+        return file.seekMp3(positionMs, durationMs, skipMs);
+    }
 private:
     MusicCacheFile& file;
 };
 
-bool playMp3(Mp3Stream& stream, MusicOutput& output, MusicDownload* download = nullptr) {
+bool playMp3(Mp3Stream& stream, MusicOutput* output, MusicDownload* download = nullptr,
+             VoicePlaybackStats* voiceStats = nullptr) {
     if (download) {
         const uint32_t prefillStart = millis();
         while (!cancelled.load() && !download->readyToDecode() && millis() - prefillStart < 2000) {
@@ -471,7 +627,7 @@ bool playMp3(Mp3Stream& stream, MusicOutput& output, MusicDownload* download = n
     }
     PcmFormat format;
     format.rate = stream.rate();
-    return streamPcm<true>(stream, format, &output, download);
+    return streamPcm<true>(stream, format, output, download, voiceStats);
 }
 
 bool playCached(MusicCacheFile& cached, PcmFormat format, uint32_t skipMs) {
@@ -488,7 +644,7 @@ bool playCached(MusicCacheFile& cached, PcmFormat format, uint32_t skipMs) {
         fault.store(MusicFault::Memory);
         return false;
     }
-    return playMp3(stream, output);
+    return playMp3(stream, &output);
 }
 
 bool playOffline() {
@@ -504,6 +660,8 @@ bool playOffline() {
     }
     musicStatus.store(200);
     musicDuration.store(duration);
+    transferBytes.store(format.bytes);
+    transferTotal.store(format.bytes);
     return playCached(cached, format, skipMs);
 }
 
@@ -530,6 +688,7 @@ uint32_t mediaTagBytes(HTTPClient& http) {
     return got == sizeof(lead) ? mp3TagBytes(lead) : 0;
 }
 
+
 bool playVoice(const String& token) {
     if (token.isEmpty() || WiFi.status() != WL_CONNECTED || cancelled.load()) {
         return false;
@@ -549,10 +708,110 @@ bool playVoice(const String& token) {
     const int status = http.GET();
     PcmFormat format;
     const bool ok = status == 200 && !cancelled.load()
-        && readWavHeader(http.getStream(), format, http.getSize())
-        && streamPcm(http.getStream(), format);
+        && readWavHeader(http.getStream(), format, http.getSize()) && streamPcm(http.getStream(), format);
     if (!ok && !cancelled.load()) {
         Serial.printf("Reply audio failed (HTTP %d), free heap: %u\n", status, ESP.getFreeHeap());
+    }
+    return ok;
+}
+
+class LiveVoiceClient : public WiFiClientSecure {
+public:
+    int available() override {
+        if (cancelled.load()) {
+            if (!closed) {
+                stop();
+                closed = true;
+            }
+            return 0;
+        }
+        return WiFiClientSecure::available();
+    }
+
+private:
+    bool closed = false;
+};
+
+class LiveVoiceUpload final : public Stream {
+public:
+    LiveVoiceUpload(std::unique_ptr<uint8_t[]> data, size_t size)
+        : buffer(std::move(data)), remaining(size) {}
+
+    int available() override { return remaining; }
+    int peek() override { return remaining ? buffer[offset] : -1; }
+    int read() override {
+        char byte;
+        return readBytes(&byte, 1) == 1 ? uint8_t(byte) : -1;
+    }
+    size_t readBytes(char* dest, size_t size) override {
+        const size_t count = std::min(size, remaining);
+        if (count) {
+            memcpy(dest, buffer.get() + offset, count);
+            offset += count;
+            remaining -= count;
+            if (!remaining) {
+                buffer.reset();
+            }
+        }
+        return count;
+    }
+    size_t write(uint8_t) override { return 0; }
+
+private:
+    std::unique_ptr<uint8_t[]> buffer;
+    size_t offset = 0;
+    size_t remaining;
+};
+
+bool playLiveVoice(const String& token, std::unique_ptr<uint8_t[]> recording, size_t size) {
+    if (token.isEmpty() || WiFi.status() != WL_CONNECTED || cancelled.load()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> transport(musicTransport());
+    LiveVoiceClient client;
+    client.setCACert(HermesTrustRoots);
+    client.setHandshakeTimeout(5);
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setConnectTimeout(5000);
+    http.setTimeout(50000);
+    if (!http.begin(client, LiveVoiceUrl)) {
+        return false;
+    }
+    http.addHeader("Authorization", "Bearer " + token);
+    http.addHeader("Content-Type", "audio/wav");
+    http.addHeader("Accept", "audio/mpeg");
+    const char* headers[] = {"Content-Type"};
+    http.collectHeaders(headers, 1);
+    int status;
+    {
+        LiveVoiceUpload upload(std::move(recording), size);
+        status = http.sendRequest("POST", &upload, size);
+    }
+    if (status != 200 || cancelled.load() || !http.header("Content-Type").startsWith("audio/mpeg")) {
+        if (!cancelled.load()) {
+            Serial.printf("Live voice HTTP %d\n", status);
+            liveLastResult.store(0);
+        }
+        return false;
+    }
+    ReplyMp3Source source;
+    Mp3Stream decoder(source, 0);
+    const bool ready = decoder.ready() && source.begin(http.getStream(), http.getSize());
+    const bool fullyBuffered = ready && source.fullyBuffered();
+    if (fullyBuffered) {
+        http.end();
+    }
+    VoicePlaybackStats stats(source);
+    const bool ok = ready && playMp3(decoder, nullptr, nullptr, &stats);
+    if (!cancelled.load()) {
+        liveLastGapCount.store(stats.gaps);
+        liveLastMaxGap.store(stats.longestGapMs);
+        liveLastFullyBuffered.store(fullyBuffered);
+        liveLastResult.store(ok ? 1 : 0);
+        Serial.printf("Live voice playback %s, full buffer %u, gaps %lu, longest %lu ms, stack %u\n",
+                      ok ? "ok" : "failed", unsigned(fullyBuffered), static_cast<unsigned long>(stats.gaps),
+                      static_cast<unsigned long>(stats.longestGapMs), unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
     return ok;
 }
@@ -688,7 +947,7 @@ bool playDirect(AudioBridgeLock& bridge) {
         transferTotal.store(contentLength);
         CachedMp3 source(cache);
         stream.prepare(source, resumeMs);
-        return playMp3(stream, output);
+        return playMp3(stream, &output);
     }
     uint32_t offset = 0;
     if (contentLength > 0 && mp3SeekByte(musicStartMs, duration, 0, contentLength)) {
@@ -728,7 +987,7 @@ bool playDirect(AudioBridgeLock& bridge) {
     transferTotal.store(download.total());
     transferCacheFailed.store(download.cacheFailed());
     transport.unlock();
-    const bool ok = playMp3(stream, output, &download);
+    const bool ok = playMp3(stream, &output, &download);
     download.stop(ok);
     transferBytes.store(download.received());
     transferTotal.store(download.total());
@@ -742,6 +1001,11 @@ bool playDirect(AudioBridgeLock& bridge) {
 }
 
 bool runAudioJob() {
+    if (liveRecording) {
+        auto recording = std::move(liveRecording);
+        AudioBridgeLock bridge;
+        return bridge && playLiveVoice(deviceToken(), std::move(recording), liveRecordingSize);
+    }
     if (requestedOffline) {
         return !cancelled.load() && playOffline();
     }
@@ -778,6 +1042,9 @@ static bool audioRequestBusy() {
 static void startAudioRequest() {
     cancelled.store(false);
     musicPlaybackPaused.store(false);
+    musicSeekMode.store(SeekMode::Off);
+    musicSeekTarget.store(NoMusicSeek);
+    transferTagBytes.store(0);
     level.store(0);
     fault.store(MusicFault::None);
     state.store(ReplyAudioState::Loading);
@@ -795,6 +1062,30 @@ bool requestReplyAudio(const String& id) {
     requestedOffline = false;
     startAudioRequest();
     return true;
+}
+
+bool requestLiveVoice(std::unique_ptr<uint8_t[]>&& recording, size_t size) {
+    if (audioRequestBusy() || !audioTask || !recording || !size) {
+        return false;
+    }
+    liveRecording = std::move(recording);
+    liveRecordingSize = size;
+    liveLastGapCount.store(0);
+    liveLastMaxGap.store(0);
+    liveLastFullyBuffered.store(false);
+    liveLastResult.store(-1);
+    startAudioRequest();
+    return true;
+}
+
+void printLiveVoicePlaybackStatus() {
+    const int result = liveLastResult.load();
+    if (result >= 0) {
+        Serial.printf("Live voice last result %s, full buffer %u, gaps %lu, longest %lu ms\n",
+                      result ? "ok" : "failed", unsigned(liveLastFullyBuffered.load()),
+                      static_cast<unsigned long>(liveLastGapCount.load()),
+                      static_cast<unsigned long>(liveLastMaxGap.load()));
+    }
 }
 
 bool requestMusicTrack(int index, const String& id, uint8_t quality, uint32_t startMs,
@@ -832,6 +1123,9 @@ bool requestOfflineMusic(int index, uint32_t startMs, const String& id) {
     musicStartMs = startMs;
     track = {};
     musicStatus.store(0);
+    transferBytes.store(0);
+    transferTotal.store(0);
+    transferCacheFailed.store(false);
     musicElapsed.store(startMs);
     if (!startMs) {
         musicDuration.store(0);
@@ -874,6 +1168,32 @@ MusicFault musicFault() {
 
 uint32_t musicElapsedMs() {
     return musicElapsed.load();
+}
+
+uint32_t musicProgressPositionMs() {
+    const uint32_t seek = musicSeekTarget.load();
+    return seek == NoMusicSeek ? musicElapsedMs() : seek;
+}
+
+uint32_t musicSeekLimitMs() {
+    const uint32_t duration = musicDuration.load();
+    switch (musicSeekMode.load()) {
+    case SeekMode::Cached:
+        return musicBufferedSeekLimit(duration, 1, 1);
+    case SeekMode::Download:
+        return musicBufferedSeekLimit(duration, transferBytes.load(), transferTotal.load(), transferTagBytes.load());
+    default:
+        return 0;
+    }
+}
+
+bool requestMusicSeek(uint32_t positionMs) {
+    const uint32_t limit = musicSeekLimitMs();
+    if (!limit || cancelled.load() || state.load() != ReplyAudioState::Playing) {
+        return false;
+    }
+    musicSeekTarget.store(std::min(positionMs, limit));
+    return true;
 }
 
 uint32_t musicDurationMs() {

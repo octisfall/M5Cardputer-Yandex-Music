@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <memory>
 #include <vector>
 
 enum class ReplyAudioState { Idle, Loading, Playing, Finished, Failed, Cancelled };
@@ -34,9 +35,12 @@ struct MusicList {
     int offset = 0;
     int total = 0;
     int pageSize = 0;
+    bool artists = false;
 };
 
 bool requestReplyAudio(const String& id);
+bool requestLiveVoice(std::unique_ptr<uint8_t[]>&& recording, size_t size);
+void printLiveVoicePlaybackStatus();
 bool requestMusicTrack(int index, const String& id, uint8_t quality, uint32_t startMs,
                        WaveAction wave = WaveAction::Off, uint32_t wavePlayedMs = 0);
 void setMusicBass(uint8_t level);
@@ -49,7 +53,10 @@ LikedTrack likedTrack();
 int likedTrackStatus();
 MusicFault musicFault();
 uint32_t musicElapsedMs();
+uint32_t musicProgressPositionMs();
 uint32_t musicDurationMs();
+uint32_t musicSeekLimitMs();
+bool requestMusicSeek(uint32_t positionMs);
 struct MusicTransfer {
     uint32_t bytes;
     uint32_t total;

@@ -58,7 +58,8 @@ struct WifiCredentials {
 };
 
 void announce(ConnectionState state, const String& text = "", const String& transcript = "", const String& id = "", const String& session = "") {
-    const bool hasReply = state == ConnectionState::Reply || state == ConnectionState::ReplyError;
+    const bool hasReply = state == ConnectionState::Reply || state == ConnectionState::ReplyError
+        || state == ConnectionState::VoiceReady || state == ConnectionState::VoiceError;
     if (announced && state == currentState && !hasReply) {
         return;
     }
@@ -178,8 +179,9 @@ void connectKnownNetwork(int scannedCount) {
     }
 }
 
-bool findOldestPendingNote(String& earliest, bool& isText) {
-    isText = false;
+enum class NoteType { Audio, Text, Voice };
+
+bool findOldestPendingNote(String& earliest, NoteType& type) {
     earliest = "";
     if (!takeCard()) {
         return false;
@@ -190,20 +192,24 @@ bool findOldestPendingNote(String& earliest, bool& isText) {
         if (directory && directory.isDirectory()) {
             for (File entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
                 const String name = entry.name();
-                if (!entry.isDirectory()) {
+                if (!entry.isDirectory() && !name.endsWith(SentVoiceWavSuffix)) {
                     String id;
-                    bool text = false;
-                    if (name.endsWith(".wav")) {
+                    NoteType candidate = NoteType::Audio;
+                    if (name.endsWith(VoiceWavSuffix)) {
+                        id = name.substring(0, name.length() - (sizeof(VoiceWavSuffix) - 1));
+                        candidate = NoteType::Voice;
+                    } else if (name.endsWith(".wav")) {
                         id = name.substring(0, name.length() - 4);
                     } else if (name.endsWith(".msg")) {
                         id = name.substring(0, name.length() - 4);
-                        text = true;
+                        candidate = NoteType::Text;
                     }
                     if (!id.isEmpty()) {
                         const String result = String(QueuePath) + "/" + id + ".txt";
-                        if (!SD.exists(result) && (earliest.isEmpty() || id < earliest)) {
+                        if ((candidate == NoteType::Voice || !SD.exists(result))
+                            && (earliest.isEmpty() || id < earliest)) {
                             earliest = id;
-                            isText = text;
+                            type = candidate;
                         }
                     }
                 }
@@ -242,18 +248,35 @@ bool saveNote(const String& id, const String& transcript, const String& reply, c
     return saved;
 }
 
-int contactBridge(const String& id, const String& token, bool upload, JsonDocument& data, bool isText) {
+bool archiveVoiceRecording(const String& id) {
+    if (!takeCard()) {
+        return false;
+    }
+    bool archived = false;
+    if (mountCard()) {
+        const String base = String(QueuePath) + "/" + id;
+        archived = SD.rename(base + VoiceWavSuffix, base + SentVoiceWavSuffix);
+        unmountCard();
+    }
+    releaseCard();
+    return archived;
+}
+
+int contactBridge(const String& id, const String& token, bool upload, JsonDocument& data, NoteType type) {
     WiFiClientSecure client;
     client.setCACert(HermesTrustRoots);
     client.setHandshakeTimeout(5);
     HTTPClient request;
     request.setConnectTimeout(5000);
     request.setTimeout(7000);
-    const String url = (upload && isText) ? String(BridgeTextUrl) + id : String(BridgeUrl) + id;
+    const String url = (upload && type == NoteType::Text) ? String(BridgeTextUrl) + id : String(BridgeUrl) + id;
     if (!request.begin(client, url)) {
         return 0;
     }
     request.addHeader("Authorization", "Bearer " + token);
+    if (type == NoteType::Voice) {
+        request.addHeader("X-Cardputer-Reply", "audio");
+    }
     int code = 0;
     if (!upload) {
         code = request.GET();
@@ -267,7 +290,7 @@ int contactBridge(const String& id, const String& token, bool upload, JsonDocume
                     request.addHeader("X-Cardputer-Session", session);
                 }
             }
-            if (isText) {
+            if (type == NoteType::Text) {
                 const String path = String(QueuePath) + "/" + id + ".msg";
                 File file = SD.open(path, FILE_READ);
                 if (file) {
@@ -281,7 +304,8 @@ int contactBridge(const String& id, const String& token, bool upload, JsonDocume
                     code = request.POST(serialized);
                 }
             } else {
-                const String path = String(QueuePath) + "/" + id + ".wav";
+                const String path = String(QueuePath) + "/" + id
+                    + (type == NoteType::Voice ? VoiceWavSuffix : ".wav");
                 File audio = SD.open(path, FILE_READ);
                 if (audio) {
                     request.addHeader("Content-Type", "audio/wav");
@@ -293,7 +317,16 @@ int contactBridge(const String& id, const String& token, bool upload, JsonDocume
         }
         releaseCard();
     }
-    if (code == 200 || code == 202) {
+    data.clear();
+    if (type == NoteType::Voice && (code == 200 || code == 202 || code == 404 || code == 409)) {
+        JsonDocument filter;
+        filter["status"] = true;
+        filter["voice"] = true;
+        if (deserializeJson(data, request.getString(), DeserializationOption::Filter(filter))
+            || !(data["voice"] | false)) {
+            code = 0;
+        }
+    } else if (code == 200 || code == 202) {
         if (deserializeJson(data, request.getString())) {
             code = 0;
         }
@@ -404,7 +437,7 @@ void syncLoop(void*) {
     constexpr uint32_t FirstPollDelay = 1200;
     uint32_t notePollDelay = FirstPollDelay;
     bool connected = false;
-    bool isText = false;
+    NoteType type = NoteType::Audio;
     String id;
     String token;
     MusicDownload* download = nullptr;
@@ -532,11 +565,11 @@ void syncLoop(void*) {
         }
         if (id.isEmpty()) {
             if (static_cast<int32_t>(millis() - nextQueueScan) >= 0) {
-                const bool scanned = findOldestPendingNote(id, isText);
+                const bool scanned = findOldestPendingNote(id, type);
                 nextQueueScan = millis() + (scanned ? 30000 : 2000);
                 if (!id.isEmpty()) {
                     nextNotePoll = millis();
-                    notePollDelay = FirstPollDelay;
+                    notePollDelay = type == NoteType::Voice ? 500 : FirstPollDelay;
                 } else if (scanned) {
                     announce(ConnectionState::Online);
                 }
@@ -556,12 +589,21 @@ void syncLoop(void*) {
             continue;
         }
         JsonDocument response;
-        int code = contactBridge(id, token, false, response, isText);
+        int code = contactBridge(id, token, false, response, type);
         if (code == 404) {
             announce(ConnectionState::Sending);
-            code = contactBridge(id, token, true, response, isText);
+            code = contactBridge(id, token, true, response, type);
         }
-        if (code == 200 || code == 202) {
+        if (type == NoteType::Voice && (code == 200 || code == 202 || code == 409)) {
+            const String status = response["status"] | "";
+            if ((status == "ready" || status == "error" || code == 409) && archiveVoiceRecording(id)) {
+                announce(status == "ready" ? ConnectionState::VoiceReady : ConnectionState::VoiceError, "", "", id);
+                id = "";
+                nextQueueScan = millis();
+                continue;
+            }
+            announce(ConnectionState::Waiting);
+        } else if (code == 200 || code == 202) {
             const String result = response["status"] | "";
             if (result == "ready" || result == "error") {
                 const String reply = response["reply"] | "";
@@ -589,7 +631,8 @@ void syncLoop(void*) {
             continue;
         }
         nextNotePoll = millis() + notePollDelay;
-        notePollDelay = std::min<uint32_t>(3500, notePollDelay + 600);
+        notePollDelay = type == NoteType::Voice ? std::min<uint32_t>(1200, notePollDelay + 200)
+                                               : std::min<uint32_t>(3500, notePollDelay + 600);
     }
 }
 

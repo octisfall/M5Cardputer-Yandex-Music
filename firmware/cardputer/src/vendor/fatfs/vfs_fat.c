@@ -14,7 +14,6 @@
 
 // Based on esp-idf v4.4.7, components/fatfs/vfs/vfs_fat.c.
 // Local change: allocate FatFs file objects (including sector caches) on open.
-#if MUSIC_ONLY
 
 #include "esp_idf_version.h"
 #if ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(4, 4, 7)
@@ -1135,5 +1134,3 @@ static int vfs_fat_utime(void *ctx, const char *path, const struct utimbuf *time
 }
 
 #endif // CONFIG_VFS_SUPPORT_DIR
-
-#endif  // MUSIC_ONLY

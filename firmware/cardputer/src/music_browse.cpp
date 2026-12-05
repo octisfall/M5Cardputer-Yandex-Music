@@ -1,4 +1,5 @@
 #include "music_browse.h"
+#include "diag_log.h"
 #include "music_cache.h"
 #include "network.h"
 #include "yandex_music.h"
@@ -26,6 +27,7 @@ int resultStatus = 0;
 String reactionId;
 TrackReaction reactionAction = TrackReaction::Unknown;
 uint32_t reactionRevision = 0;
+uint32_t reactionRequestedAt = 0;
 bool reactionReady = false;
 bool removeReaction = false;
 YandexReactionResult reactionResult;
@@ -73,6 +75,7 @@ bool requestMusicReaction(const String& id, TrackReaction reaction, bool remove)
     reactionAction = reaction;
     removeReaction = remove;
     reactionRevision = yandexTokenRevision();
+    reactionRequestedAt = millis();
     wakeMusicNetwork();
     return true;
 }
@@ -138,11 +141,16 @@ bool runMusicBrowse(MusicBrowseMode allowed, bool cachedLikesOnly) {
             reactionAction = TrackReaction::Unknown;
         }
         YandexReactionResult response;
+        const uint32_t started = millis();
         if (WiFi.status() == WL_CONNECTED) {
             response = changeYandexReaction(id, action, remove, revision);
         } else {
             response.status = 503;
         }
+        diagLogf("REACTION ms=%u e2e=%u status=%d heap=%u max=%u", millis() - started,
+                 millis() - reactionRequestedAt, response.status, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+        Serial.printf("REACTION ms=%u e2e=%u status=%d heap=%u max=%u\n", millis() - started,
+                      millis() - reactionRequestedAt, response.status, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
         std::lock_guard<std::mutex> lock(browseLock);
         reactionResult = response;
         reactionReady = true;
@@ -171,11 +179,17 @@ bool runMusicBrowse(MusicBrowseMode allowed, bool cachedLikesOnly) {
         status = 200;
     } else if (WiFi.status() != WL_CONNECTED) {
         status = 503;
+    } else if (request.mode == MusicBrowseMode::SearchArtists) {
+        status = browseYandexArtists(true, request.query, list);
+    } else if (request.mode == MusicBrowseMode::LikesArtists) {
+        status = browseYandexArtists(false, request.query, list);
+    } else if (request.mode == MusicBrowseMode::ArtistTracks) {
+        status = browseYandexArtistTracks(request.query, request.offset, list);
     } else {
         status = browseYandexMusic(request.mode == MusicBrowseMode::Search, request.query,
                                   request.offset, list);
     }
-    if (request.mode != MusicBrowseMode::Offline) {
+    if (request.mode == MusicBrowseMode::Likes || request.mode == MusicBrowseMode::Search) {
         Serial.printf("Music browse %s HTTP %d, %u tracks in %u ms, free heap %u\n",
                       request.mode == MusicBrowseMode::Search ? "search" : "likes", status,
                       unsigned(list.items.size()), millis() - started, ESP.getFreeHeap());

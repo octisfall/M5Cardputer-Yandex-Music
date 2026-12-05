@@ -19,6 +19,7 @@ constexpr int PageSize = 12;
 constexpr int SearchSize = 24;
 constexpr uint32_t ReactionTtlMs = 30u * 60u * 1000u;
 constexpr uint32_t LikesPageTtlMs = 30u * 60u * 1000u;
+constexpr uint32_t ReactionRefreshTimeoutMs = 9000;
 
 struct TrackDetails {
     LikedTrack track;
@@ -297,6 +298,10 @@ bool readReactionIndex(Stream& input, std::vector<uint64_t>& ids, uint32_t deadl
     return token == ']';
 }
 
+bool retryableRead(int status) {
+    return status < 0 || status == 502 || status == 503 || status == 504;
+}
+
 int refreshReactions(bool disliked) {
     auto& list = disliked ? dislikes : likes;
     auto& expires = disliked ? refreshDislikesAt : refreshAt;
@@ -308,24 +313,45 @@ int refreshReactions(bool disliked) {
     if (accountStatus != 200) {
         return accountStatus;
     }
-    WiFiClientSecure client;
-    HTTPClient http;
     const String path = "/users/" + accountId + (disliked ? "/dislikes/tracks" : "/likes/tracks");
-    if (!beginApiRequest(client, http, path, 5000)) {
-        return 502;
-    }
-    const int status = http.GET();
-    if (status != 200) {
-        logConnectionFailure(client, status);
-        return status;
-    }
-    const uint32_t deadline = browseDeadline ? browseDeadline : millis() + 9000;
+    const uint32_t deadline = browseDeadline ? browseDeadline : millis() + ReactionRefreshTimeoutMs;
     std::vector<uint64_t> ids;
     ids.reserve(std::max<size_t>(list.size(), 128));
-    if (!readReactionIndex(http.getStream(), ids, deadline)) {
-        Serial.printf("Music %s index incomplete after %u ms, free heap %u\n",
-                      disliked ? "dislikes" : "likes", millis() - started, ESP.getFreeHeap());
-        return 502;
+    int status = 502;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int32_t remaining = static_cast<int32_t>(deadline - millis());
+        if (remaining < 400) {
+            break;
+        }
+        YandexResponseClient client;
+        HTTPClient http;
+        const auto timeout = std::min<int32_t>(remaining, attempt ? 5000 : 3500);
+        if (!beginApiRequest(client, http, path, timeout)) {
+            return 502;
+        }
+        status = http.GET();
+        if (status == 200) {
+            // Stream's timeout applies to find() and readBytes(), independently of the socket.
+            client.Stream::setTimeout(timeout);
+            ids.clear();
+            if (readReactionIndex(client, ids, deadline)) {
+                break;
+            }
+            Serial.printf("Music %s index incomplete after %u ms, ids=%u\n",
+                          disliked ? "dislikes" : "likes", millis() - started, unsigned(ids.size()));
+            status = 502;
+        } else {
+            logConnectionFailure(client, status);
+            if (!retryableRead(status)) {
+                return status;
+            }
+        }
+    }
+    if (sessionRevision != tokenRevision.load()) {
+        return 401;
+    }
+    if (status != 200) {
+        return status;
     }
     list.swap(ids);
     if (!disliked) {
@@ -351,7 +377,7 @@ TrackDetails describe(JsonObjectConst row, bool includeUnavailable = false) {
     TrackDetails info;
     if (includeUnavailable || (row["available"] | false)) {
         info.track.id = trackId(row["id"]);
-        info.track.title = row["title"] | "Unknown track";
+        info.track.title = row["title"] | "Трек без названия";
         for (JsonObjectConst artist : row["artists"].as<JsonArrayConst>()) {
             const char* name = artist["name"] | "";
             if (*name) {
@@ -747,7 +773,7 @@ int browseYandexMusic(bool search, const String& query, int offset, MusicList& l
         MusicListItem item;
         item.index = index;
         item.id = String(static_cast<unsigned long long>(likes[index]));
-        item.title = "Unavailable track";
+        item.title = "Трек недоступен";
         item.playable = false;
         for (JsonObjectConst row : tracks) {
             if (trackId(row["id"]) == item.id) {
@@ -779,6 +805,118 @@ int browseYandexMusic(bool search, const String& query, int offset, MusicList& l
     return 200;
 }
 
+namespace {
+void selectArtistFields(JsonObject filter) {
+    filter["id"] = true;
+    filter["name"] = true;
+}
+
+void addArtist(JsonObjectConst row, MusicList& list) {
+    const String id = trackId(row["id"]);
+    const char* name = row["name"] | "";
+    if (id.isEmpty() || !*name) {
+        return;
+    }
+    MusicListItem item;
+    item.id = id;
+    item.title = name;
+    item.index = static_cast<int>(list.items.size());
+    list.items.push_back(std::move(item));
+}
+}  // namespace
+
+int browseYandexArtists(bool search, const String& query, MusicList& list) {
+    const BrowseWindow window;
+    const uint32_t started = millis();
+    if (!startSession()) {
+        return 401;
+    }
+    yandexEnsureTlsHeadroom(true);
+    list.artists = true;
+    JsonDocument result;
+    JsonDocument filter;
+    if (search) {
+        selectArtistFields(filter["result"]["artists"]["results"][0].to<JsonObject>());
+        const int status = getJson("/search?type=artist&page=0&text=" + encode(query), filter, result);
+        if (status != 200) {
+            return status;
+        }
+        const JsonObjectConst artists = result["result"]["artists"];
+        for (JsonObjectConst row : artists["results"].as<JsonArrayConst>()) {
+            addArtist(row, list);
+            if (list.items.size() >= SearchSize) {
+                break;
+            }
+        }
+        list.total = static_cast<int>(list.items.size());
+        list.pageSize = SearchSize;
+        Serial.printf("Music search artists HTTP 200, %u artists in %u ms, free heap %u\n",
+                      unsigned(list.items.size()), millis() - started, ESP.getFreeHeap());
+        return 200;
+    }
+    const int accountStatus = ensureAccountId();
+    if (accountStatus != 200) {
+        return accountStatus;
+    }
+    JsonObject artist = filter["result"][0].to<JsonObject>();
+    selectArtistFields(artist);
+    selectArtistFields(artist["artist"].to<JsonObject>());
+    const int status = getJson("/users/" + accountId + "/likes/artists", filter, result);
+    if (status != 200) {
+        return status;
+    }
+    const JsonArrayConst rows = result["result"].as<JsonArrayConst>();
+    if (rows.isNull()) {
+        return 502;
+    }
+    for (JsonObjectConst row : rows) {
+        const JsonObjectConst nested = row["artist"];
+        addArtist(nested.isNull() ? row : nested, list);
+    }
+    list.total = static_cast<int>(list.items.size());
+    Serial.printf("Music liked artists HTTP 200, %d artists in %u ms, free heap %u\n",
+                  list.total, millis() - started, ESP.getFreeHeap());
+    return 200;
+}
+
+int browseYandexArtistTracks(const String& artistId, int offset, MusicList& list) {
+    const BrowseWindow window;
+    const uint32_t started = millis();
+    if (!startSession() || artistId.isEmpty()) {
+        return 401;
+    }
+    yandexEnsureTlsHeadroom(true);
+    {
+        std::lock_guard<std::mutex> lock(listLock);
+        std::vector<TrackDetails>().swap(visibleTracks);
+    }
+    JsonDocument result;
+    JsonDocument filter;
+    selectTrackFields(filter["result"]["tracks"][0].to<JsonObject>());
+    filter["result"]["pager"]["total"] = true;
+    const int page = offset / PageSize;
+    const int status = getJson("/artists/" + encode(artistId) + "/tracks?page=" + String(page)
+                               + "&page-size=" + String(PageSize), filter, result);
+    if (status != 200) {
+        return status;
+    }
+    const JsonObjectConst pageData = result["result"];
+    const JsonArrayConst tracks = pageData["tracks"].as<JsonArrayConst>();
+    if (tracks.isNull()) {
+        return 502;
+    }
+    list.offset = page * PageSize;
+    list.pageSize = PageSize;
+    list.total = pageData["pager"]["total"] | (list.offset + static_cast<int>(tracks.size()));
+    int index = list.offset;
+    for (JsonObjectConst row : tracks) {
+        addTrack(describe(row), index++, list);
+    }
+    Serial.printf("Music artist %s tracks HTTP 200, %u tracks in %u ms, free heap %u\n",
+                  artistId.c_str(), unsigned(list.items.size()), millis() - started, ESP.getFreeHeap());
+    return 200;
+}
+
 int resolveYandexTrack(int index, const String& requestedId, uint8_t quality, LikedTrack& track,
                        uint32_t& duration, String& mediaUrl) {
     if (!startSession()) {
@@ -789,7 +927,10 @@ int resolveYandexTrack(int index, const String& requestedId, uint8_t quality, Li
     if (id.isEmpty()) {
         const int status = refreshLikes();
         if (status != 200) {
-            return status;
+            if (!retryableRead(status) || index < 0 || size_t(index) >= likes.size()) {
+                return status;
+            }
+            Serial.println("Music using last complete likes index");
         }
         if (likes.empty()) {
             return 422;

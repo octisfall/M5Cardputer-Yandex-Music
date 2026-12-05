@@ -9,6 +9,8 @@ bool saveYandexToken(const String& token);
 bool clearYandexToken();
 constexpr uint32_t YandexBrowseTimeoutMs = 13500;
 int browseYandexMusic(bool search, const String& query, int offset, MusicList& list);
+int browseYandexArtists(bool search, const String& query, MusicList& list);
+int browseYandexArtistTracks(const String& artistId, int offset, MusicList& list);
 int resolveYandexTrack(int index, const String& id, uint8_t quality, LikedTrack& track,
                        uint32_t& duration, String& mediaUrl);
 struct YandexReactionResult {

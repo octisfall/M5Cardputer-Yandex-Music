@@ -1,7 +1,6 @@
 #pragma once
 
 #include "voice_audio.h"
-#include <memory>
 
 bool listMusicCache(int offset, MusicList& list, bool useIndex = false);
 bool trimMusicCache(uint64_t limit);
@@ -18,6 +17,7 @@ constexpr uint32_t MusicSeekMarginMs = 3000;
 uint32_t mp3SeekByte(uint32_t startMs, uint32_t durationMs, uint32_t tag, uint32_t bytes);
 // Size of the ID3v2 tag described by the first ten file bytes (`lead`), 0 when there is none.
 uint32_t mp3TagBytes(const uint8_t* lead);
+uint32_t musicBufferedSeekLimit(uint32_t durationMs, uint32_t bytes, uint32_t total, uint32_t tagBytes = 0);
 
 class MusicCacheFile {
 public:
@@ -32,14 +32,20 @@ public:
     bool openMatchingMp3(const String& id, uint32_t bytes, uint32_t startMs, uint32_t duration, uint32_t& skipMs);
     int read(uint8_t* buffer, size_t size);
     int readDownload(uint8_t* buffer, size_t size, uint32_t offset);
+    bool seekDownload(uint32_t positionMs, uint32_t durationMs, uint32_t total, uint32_t& offset, uint32_t& skipMs);
+    bool seekMp3(uint32_t positionMs, uint32_t durationMs, uint32_t& skipMs);
+    bool seekPcm(uint32_t positionMs, uint32_t rate, uint32_t& remaining);
     bool append(const uint8_t* buffer, size_t size);
     bool completeDownload(uint64_t limit);
 
 private:
+    bool openPlayback(uint32_t position);
+
     String destination;
     int downloadFd = -1;
     int playbackFd = -1;
     uint64_t downloadId = 0;
+    uint64_t downloadPlayed = 0;
     uint32_t cursor = 0;
     uint32_t end = 0;
     uint32_t written = 0;
@@ -48,19 +54,4 @@ private:
     bool mounted = false;
     bool pending = false;
     bool persistent = false;
-};
-
-// Optional SD copy of the compressed network stream. The producer never waits for the card.
-class MusicCacheWriter {
-public:
-    ~MusicCacheWriter();
-    bool begin(const LikedTrack& track, uint32_t duration, uint32_t capacity, uint64_t limit);
-    bool hasRoom(size_t bytes) const;
-    void append(const uint8_t* data, size_t bytes);
-    void finish(bool complete);
-    bool failed() const;
-
-private:
-    struct Job;
-    Job* job = nullptr;
 };

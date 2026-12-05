@@ -1,7 +1,6 @@
 #include "music_cache.h"
 #include "diag_log.h"
 #include "network.h"
-#include "system_monitor.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,13 +8,11 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdlib>
-#include <new>
 #include <utility>
 #include <mutex>
 #include <fcntl.h>
 #include <unistd.h>
 #include <SD.h>
-#include <freertos/stream_buffer.h>
 
 namespace {
 
@@ -27,9 +24,9 @@ constexpr uint32_t Magic = 0x31434D48;
 constexpr int PageSize = 12;
 constexpr uint32_t Mp3 = 1;
 constexpr uint32_t CacheCardFrequency = 10000000;
+constexpr size_t DownloadWriteBlock = 8 * 1024;
 constexpr uint32_t DownloadSyncBytes = 64 * 1024;
 std::atomic<uint32_t> usedMB{0};
-std::atomic<bool> cacheWriterBusy{false};
 uint32_t cacheGeneration = 0;
 
 struct Header {
@@ -125,7 +122,11 @@ std::vector<Entry> scan(uint64_t& used, uint64_t& latest) {
     if (!directory || !directory.isDirectory()) {
         return entries;
     }
-    for (File file = directory.openNextFile(); file; file = directory.openNextFile()) {
+    for (;;) {
+        File file = directory.openNextFile();
+        if (!file) {
+            break;
+        }
         if (file.isDirectory()) {
             continue;
         }
@@ -170,6 +171,9 @@ bool makeRoom(std::vector<Entry>& entries, uint64_t& used, uint64_t incoming, ui
               uint64_t replacing = 0) {
     if (incoming > limit) {
         return false;
+    }
+    if (used <= limit - incoming) {
+        return true;
     }
     std::sort(entries.begin(), entries.end(), oldestFirst);
     auto entry = entries.begin();
@@ -252,9 +256,8 @@ bool trimMusicCache(uint64_t limit) {
     uint64_t used, latest;
     auto entries = scan(used, latest);
     const bool trimmed = !limit || makeRoom(entries, used, 0, limit);
-    if (!cacheWriterBusy.load()) {
-        removePending();
-    }
+    // Maintenance runs on the audio task between playback jobs.
+    removePending();
     publish(entries, used);
     return trimmed;
 }
@@ -354,6 +357,15 @@ uint32_t mp3SeekByte(uint32_t startMs, uint32_t durationMs, uint32_t tag, uint32
     return offset + 2048 < bytes ? offset : 0;
 }
 
+uint32_t musicBufferedSeekLimit(uint32_t durationMs, uint32_t bytes, uint32_t total, uint32_t tagBytes) {
+    if (!durationMs || total <= tagBytes || bytes <= tagBytes) {
+        return 0;
+    }
+    const uint32_t downloadedMs = uint64_t(std::min(bytes, total) - tagBytes) * durationMs / (total - tagBytes);
+    const uint32_t reserveMs = bytes >= total ? 250 : 2000;
+    return downloadedMs > reserveMs ? downloadedMs - reserveMs : 0;
+}
+
 static uint32_t seekCachedMp3(File& file, uint32_t bytes, uint32_t startMs, uint32_t duration, uint32_t& skipMs) {
     skipMs = startMs;
     if (!mp3SeekByte(startMs, duration, 0, bytes)) {
@@ -431,6 +443,7 @@ bool MusicCacheFile::openTrack(int index, const String& id, LikedTrack& track, u
     track.artist = header.artist;
     track.index = index;
     track.count = entries.size();
+    generation = cacheGeneration;
     retainMountedCard();
     mounted = true;
     return true;
@@ -452,15 +465,13 @@ bool MusicCacheFile::beginDownload(const LikedTrack& track, uint32_t duration, u
         diagLogf("CACHE directory failed errno=%d", errno);
         return false;
     }
-    uint64_t latest = 0;
-    {
-        std::lock_guard<std::mutex> lock(indexLock);
-        for (const auto& entry : cachedEntries) {
-            latest = std::max(latest, entry.played);
-        }
-    }
+    // Refresh the index while the track is still loading. This also picks up a swapped card.
+    uint64_t used, latest;
+    const auto entries = scan(used, latest);
+    publish(entries, used);
     destination = fileName(id, true);
     downloadId = id;
+    downloadPlayed = latest + 1;
     generation = cacheGeneration;
     persistent = limit != 0;
     if (SD.exists(Pending) && !SD.remove(Pending)) {
@@ -472,7 +483,7 @@ bool MusicCacheFile::beginDownload(const LikedTrack& track, uint32_t duration, u
     header.rate = duration;
     header.bytes = limitBytes;
     header.reserved = Mp3;
-    header.played = latest + 1;
+    header.played = downloadPlayed;
     copyLabel(header.title, sizeof(header.title), track.title);
     copyLabel(header.artist, sizeof(header.artist), track.artist);
     char path[sizeof(CardMountPath) + sizeof(Pending) - 1];
@@ -501,14 +512,10 @@ int MusicCacheFile::read(uint8_t* buffer, size_t size) {
         return 0;
     }
     Card card;
-    if (!card) {
+    if (!card || generation != cacheGeneration || !openPlayback(cursor)) {
         return -2;
     }
-    File file = SD.open(destination);
-    if (!file || !file.seek(cursor)) {
-        return -2;
-    }
-    const int received = file.read(buffer, std::min<size_t>(size, end - cursor));
+    const int received = ::read(playbackFd, buffer, std::min<size_t>(size, end - cursor));
     if (received <= 0) {
         return -2;
     }
@@ -535,6 +542,7 @@ bool MusicCacheFile::openMatchingMp3(const String& id, uint32_t bytes, uint32_t 
     const uint32_t offset = seekCachedMp3(file, bytes, startMs, duration ? duration : header.rate, skipMs);
     cursor = sizeof(header) + offset;
     end = sizeof(header) + bytes;
+    generation = cacheGeneration;
     retainMountedCard();
     mounted = true;
     return true;
@@ -546,13 +554,12 @@ bool MusicCacheFile::append(const uint8_t* bytes, size_t count) {
     }
     const uint32_t previous = written;
     while (count) {
-        // Let the read-ahead task take the card lock between sectors.
+        // Let the read-ahead task take the card lock between writes.
         Card card;
         if (!card || generation != cacheGeneration) {
             return false;
         }
-        // Arduino SD uses a different SPI command for multi-sector writes.
-        const size_t block = std::min<size_t>(count, 512);
+        const size_t block = std::min(count, DownloadWriteBlock);
         const auto sent = write(downloadFd, bytes, block);
         if (sent != static_cast<ssize_t>(block)) {
             diagLogf("CACHE write failed at %u: %d/%u errno=%d", written,
@@ -591,20 +598,78 @@ int MusicCacheFile::readDownload(uint8_t* buffer, size_t size, uint32_t offset) 
         const auto received = pread(downloadFd, buffer, size, position);
         return received > 0 ? int(received) : -2;
     }
-    if (playbackFd < 0) {
-        const String path = String(CardMountPath) + (pending ? String(Pending) : destination);
-        const int fd = open(path.c_str(), O_RDONLY);
-        if (fd < 0) {
-            return -2;
-        }
-        if (lseek(fd, position, SEEK_SET) != position) {
-            close(fd);
-            return -2;
-        }
-        playbackFd = fd;
+    if (!openPlayback(position)) {
+        return -2;
     }
     const auto received = ::read(playbackFd, buffer, size);
     return received > 0 ? int(received) : -2;
+}
+
+bool MusicCacheFile::seekDownload(uint32_t positionMs, uint32_t durationMs, uint32_t total,
+                                 uint32_t& offset, uint32_t& skipMs) {
+    Card card;
+    if (!card || generation != cacheGeneration) {
+        return false;
+    }
+    const uint32_t header = sizeof(Header);
+    if (downloadFd < 0 && !openPlayback(header)) {
+        return false;
+    }
+    const int fd = downloadFd >= 0 ? downloadFd : playbackFd;
+    offset = 0;
+    skipMs = positionMs;
+    if (mp3SeekByte(positionMs, durationMs, 0, total)) {
+        uint8_t lead[10];
+        const uint32_t tag = pread(fd, lead, sizeof(lead), header) == sizeof(lead) ? mp3TagBytes(lead) : 0;
+        offset = mp3SeekByte(positionMs, durationMs, tag, total);
+        if (offset) {
+            skipMs = MusicSeekMarginMs;
+        }
+    }
+    if (downloadFd >= 0) {
+        return offset < written;
+    }
+    return lseek(playbackFd, header + offset, SEEK_SET) == header + offset;
+}
+
+bool MusicCacheFile::seekMp3(uint32_t positionMs, uint32_t durationMs, uint32_t& skipMs) {
+    uint32_t offset;
+    if (!seekDownload(positionMs, durationMs, end - sizeof(Header), offset, skipMs)) {
+        return false;
+    }
+    cursor = sizeof(Header) + offset;
+    return true;
+}
+
+bool MusicCacheFile::seekPcm(uint32_t positionMs, uint32_t rate, uint32_t& remaining) {
+    Card card;
+    if (!card || generation != cacheGeneration) {
+        return false;
+    }
+    const uint32_t position = sizeof(Header) + uint64_t(positionMs) * rate / 1000 * 2;
+    if (position >= end || !openPlayback(position) || lseek(playbackFd, position, SEEK_SET) != position) {
+        return false;
+    }
+    cursor = position;
+    remaining = end - cursor;
+    return true;
+}
+
+bool MusicCacheFile::openPlayback(uint32_t position) {
+    if (playbackFd >= 0) {
+        return true;
+    }
+    const String path = String(CardMountPath) + (pending ? String(Pending) : destination);
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    if (lseek(fd, position, SEEK_SET) != position) {
+        close(fd);
+        return false;
+    }
+    playbackFd = fd;
+    return true;
 }
 
 bool MusicCacheFile::completeDownload(uint64_t limit) {
@@ -629,15 +694,20 @@ bool MusicCacheFile::completeDownload(uint64_t limit) {
     }
 
     const size_t fileBytes = sizeof(Header) + written;
-    uint64_t used, latest;
-    auto entries = scan(used, latest);
+    std::vector<Entry> entries;
+    {
+        std::lock_guard<std::mutex> lock(indexLock);
+        entries = cachedEntries;
+    }
+    uint64_t used = 0;
     uint64_t oldSize = 0;
     for (const auto& entry : entries) {
         if (entry.id == downloadId) {
             oldSize += entry.size;
+        } else {
+            used += entry.size;
         }
     }
-    used -= oldSize;
     if (!makeRoom(entries, used, fileBytes, limit, downloadId)) {
         publish(entries, used + oldSize);
         return false;
@@ -659,144 +729,18 @@ bool MusicCacheFile::completeDownload(uint64_t limit) {
     pending = false;
     recoverReplacement();
     const String legacy = fileName(downloadId, false);
-    if (SD.exists(legacy)) {
-        SD.remove(legacy);
-    }
-    entries = scan(used, latest);
-    publish(entries, used);
+    const bool legacyRemoved = !SD.exists(legacy) || SD.remove(legacy);
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const Entry& entry) {
+        if (entry.id != downloadId) {
+            return false;
+        }
+        if (entry.mp3 || legacyRemoved) {
+            return true;
+        }
+        used += entry.size;
+        return false;
+    }), entries.end());
+    entries.push_back({downloadId, downloadPlayed, uint32_t(fileBytes), true});
+    publish(entries, used + fileBytes);
     return true;
-}
-
-struct MusicCacheWriter::Job {
-    enum class State { Writing, Commit, Discard };
-    static constexpr size_t QueueBytes = 6144;
-    static constexpr uint32_t StackBytes = 6144;
-
-    static void run(void* argument) {
-        trackTaskStack(StackBytes);
-        auto* job = static_cast<Job*>(argument);
-        job->writeFile();
-        cacheWriterBusy.store(false);
-        job->release();
-        untrackTaskStack();
-        vTaskDelete(nullptr);
-    }
-
-    void writeFile() {
-        MusicCacheFile file;
-        if (state.load() == State::Discard) {
-            return;
-        }
-        if (!file.beginDownload(track, duration, capacity, limit)) {
-            state.store(State::Discard);
-            return;
-        }
-        diagLogf("CACHE temporary file ready");
-        // Keep each FatFs write within one SD sector to use the single-block SPI path.
-        uint8_t block[512];
-        uint32_t written = 0;
-        while (state.load() != State::Discard) {
-            // Sample completion before receiving: a commit publishes all prior sends.
-            const auto beforeRead = state.load();
-            const size_t count = xStreamBufferReceive(queue, block, sizeof(block), pdMS_TO_TICKS(30));
-            if (count) {
-                if (state.load() == State::Discard || !file.append(block, count)) {
-                    state.store(State::Discard);
-                    break;
-                }
-                written += count;
-            } else if (beforeRead == State::Commit) {
-                const bool saved = file.completeDownload(musicCacheLimit());
-                diagLogf("CACHE completed bytes=%u saved=%d", written, int(saved));
-                if (!saved) {
-                    state.store(State::Discard);
-                }
-                break;
-            }
-        }
-        if (state.load() == State::Discard) {
-            diagLogf("CACHE dropped bytes=%u", written);
-        }
-    }
-
-    void release() {
-        if (references.fetch_sub(1) == 1) {
-            vStreamBufferDelete(queue);
-            delete this;
-        }
-    }
-
-    LikedTrack track;
-    uint32_t duration = 0;
-    uint32_t capacity = 0;
-    uint64_t limit = 0;
-    StreamBufferHandle_t queue = nullptr;
-    std::atomic<State> state{State::Writing};
-    std::atomic<unsigned> references{2};
-};
-
-MusicCacheWriter::~MusicCacheWriter() {
-    finish(false);
-}
-
-bool MusicCacheWriter::begin(const LikedTrack& track, uint32_t duration, uint32_t capacity, uint64_t limit) {
-    // Reserve headroom for TLS records and Wi-Fi. Audio already owns its buffers.
-    if (ESP.getFreeHeap() < 28u * 1024u || ESP.getMaxAllocHeap() < 8u * 1024u) {
-        diagLogf("CACHE low heap=%u max=%u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-        return false;
-    }
-    if (cacheWriterBusy.exchange(true)) {
-        diagLogf("CACHE writer busy");
-        return false;
-    }
-    Job* next = new (std::nothrow) Job;
-    if (next) {
-        next->queue = xStreamBufferCreate(Job::QueueBytes, 1);
-        if (next->queue) {
-            next->track = track;
-            next->duration = duration;
-            next->capacity = capacity;
-            next->limit = limit;
-            if (xTaskCreate(Job::run, "hermes-cache", Job::StackBytes, next, 1, nullptr) == pdPASS) {
-                job = next;
-                return true;
-            }
-            vStreamBufferDelete(next->queue);
-        }
-        delete next;
-    }
-    cacheWriterBusy.store(false);
-    diagLogf("CACHE could not start writer heap=%u max=%u", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-    return false;
-}
-
-bool MusicCacheWriter::hasRoom(size_t bytes) const {
-    return !job || job->state.load() != Job::State::Writing
-        || xStreamBufferSpacesAvailable(job->queue) >= bytes;
-}
-
-void MusicCacheWriter::append(const uint8_t* data, size_t bytes) {
-    if (!job || job->state.load() != Job::State::Writing) {
-        return;
-    }
-    if (xStreamBufferSpacesAvailable(job->queue) < bytes) {
-        job->state.store(Job::State::Discard);
-        diagLogf("CACHE queue full");
-        return;
-    }
-    xStreamBufferSend(job->queue, data, bytes, 0);
-}
-
-bool MusicCacheWriter::failed() const {
-    return job && job->state.load() == Job::State::Discard;
-}
-
-void MusicCacheWriter::finish(bool complete) {
-    if (!job) {
-        return;
-    }
-    auto writing = Job::State::Writing;
-    job->state.compare_exchange_strong(writing, complete ? Job::State::Commit : Job::State::Discard);
-    job->release();
-    job = nullptr;
 }

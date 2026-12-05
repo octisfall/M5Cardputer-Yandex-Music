@@ -6,6 +6,7 @@
 #include <freertos/stream_buffer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <memory>
 #include <mutex>
 
 class MusicDownload : public Mp3Source {
@@ -21,6 +22,9 @@ public:
     void resumeAfterNetwork();
     void stop(bool keepCache = false);
     int read(uint8_t* dest, size_t size) override;
+    bool seek(uint32_t positionMs, uint32_t durationMs, uint32_t& skipMs) override;
+    bool canSeek() const { return readingCard.load() && !cardReadFailed.load(); }
+    uint32_t tagBytes() const { return id3Bytes.load(); }
 
     void confirmMp3() { confirmed = true; }
     bool readyToDecode() const;
@@ -33,24 +37,22 @@ public:
         return length ? mediaOffset + length : 0;
     }
     bool cacheFailed() const {
-#if MUSIC_ONLY
         return failed.load();
-#else
-        return failed.load() || cache.failed();
-#endif
     }
 
 private:
     int readNetwork(uint8_t* dest, size_t size);
+    int readAndCache(uint8_t* block, size_t size);
+    int readLargeCachedBlock();
+    int readSmallCachedBlock();
+    int readPlaybackBlock();
     bool resumeMedia(uint32_t position);
     bool recover();
     bool fallbackFromCard();
     void publishCache();
-#if MUSIC_ONLY
     static void readAheadTask(void* argument);
     void fillPlaybackFromCard();
     int readCardAudio(uint8_t* buffer, size_t size);
-#endif
     void closeMedia();
     void serviceBrowse();
 
@@ -60,7 +62,6 @@ private:
     String& finalMediaUrl;
     const String& trackId;
     const uint8_t quality;
-#if MUSIC_ONLY
     struct CardReadTiming {
         uint32_t count = 0;
         uint32_t over20ms = 0;
@@ -79,15 +80,16 @@ private:
     std::atomic<bool> readerFinished{false};
     bool readAheadStarted = false;
     bool cacheFinalized = false;
-#else
-    MusicCacheWriter cache;
-    uint32_t cacheWaitAt = 0;
-#endif
+    size_t networkReadLimit = 0;
+    uint32_t largestNetworkRead = 0;
+    uint32_t largeNetworkReads = 0;
     StreamBufferHandle_t playback = nullptr;
     size_t bufferBytes = 0;
     uint32_t mediaOffset = 0;
     std::atomic<uint32_t> receivedBytes{0};
     std::atomic<uint32_t> totalBytes{0};
+    std::atomic<uint32_t> id3Bytes{0};
+    uint8_t id3Header[10]{};
     std::atomic<int> playbackEnd{0};
     std::atomic<bool> stopping{false};
     std::atomic<bool> stopped{false};

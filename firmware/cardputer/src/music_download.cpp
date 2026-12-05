@@ -4,11 +4,13 @@
 #include "music_browse.h"
 #include "network.h"
 #include "system_monitor.h"
+#include "tls_pool.h"
 #include "voice_audio.h"
 #include "yandex_music.h"
 
 #include <WiFi.h>
 #include <algorithm>
+#include <cstring>
 #include <new>
 
 namespace {
@@ -16,14 +18,16 @@ constexpr size_t ReadBlock = 1536;
 constexpr uint32_t StallMs = 3500;
 constexpr uint8_t MaxRecoveries = 2;
 constexpr uint32_t ReconnectMs = 12000;
-#if MUSIC_ONLY
-constexpr size_t CardReadBlock = 4096;
+constexpr size_t CardReadBlock = 16 * 1024;
+constexpr size_t CardFallbackBlock = 4 * 1024;
+constexpr size_t NetworkStackReserve = 5 * 1024;
+constexpr int CacheWriteFailed = -3;
 constexpr size_t CardPrefillBytes = 16 * 1024;
 // Allow for the list request and the following media handshake.
 constexpr uint32_t CardBrowseReserveMs = YandexBrowseTimeoutMs + 5000;
+constexpr uint32_t CardReactionReserveMs = 12000;
 constexpr uint32_t ReadAheadStackBytes = 6144;
 constexpr size_t ReadAheadBlock = 2048;
-#endif
 }
 
 MusicDownload::MusicDownload(WiFiClientSecure& client, HTTPClient& request, String& url, String& finalUrl,
@@ -56,7 +60,6 @@ bool MusicDownload::begin(const LikedTrack& track, uint32_t duration, uint64_t l
     if (!offset && limit && !cachedMusicBytes(track.id)) {
         const uint32_t capacity = length ? length
             : std::min<uint64_t>(duration ? uint64_t(duration) * 80 + 65536 : 32000000, 100000000);
-#if MUSIC_ONLY
         if (capacity <= limit) {
             const uint32_t nominalRate = (track.bitrate ? track.bitrate : 320) * 125;
             const uint32_t observedRate = duration && length ? uint64_t(length) * 1000 / duration : 0;
@@ -75,9 +78,6 @@ bool MusicDownload::begin(const LikedTrack& track, uint32_t duration, uint64_t l
                 }
             }
         }
-#else
-        failed.store(!cache.begin(track, duration, capacity, limit));
-#endif
     } else if (!limit) {
         diagLogf("CACHE disabled");
     }
@@ -91,11 +91,13 @@ bool MusicDownload::begin(const LikedTrack& track, uint32_t duration, uint64_t l
 
 void MusicDownload::finishOnNetworkTask() {
     closeMedia();
-#if MUSIC_ONLY
+    if (largestNetworkRead) {
+        diagLogf("MEDIA cache read max=%u bytes, reads over 4 KiB=%u, stack low watermark=%u",
+                 largestNetworkRead, largeNetworkReads, unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+    }
     if (playbackEnd.load() == -1 && confirmed.load()) {
         publishCache();
     }
-#endif
     if (!playbackEnd.load()) {
         playbackEnd.store(-2);
     }
@@ -113,7 +115,6 @@ void MusicDownload::stop(bool keepCache) {
         }
         scheduled = false;
     }
-#if MUSIC_ONLY
     if (readAheadStarted) {
         while (!readerFinished.load()) {
             delay(1);
@@ -132,26 +133,17 @@ void MusicDownload::stop(bool keepCache) {
         readAheadMisses = 0;
     }
     cache.reset();
-#else
-    if (cache.failed()) {
-        failed.store(true);
-    }
-    cache.finish(keepCache && confirmed.load() && playbackEnd.load() == -1);
-#endif
 }
 
 bool MusicDownload::readyToDecode() const {
-#if MUSIC_ONLY
     if (!readAheadStarted && readingCard.load()) {
         return receivedBytes.load() >= CardPrefillBytes || playbackEnd.load() != 0;
     }
-#endif
     const size_t ready = xStreamBufferBytesAvailable(playback);
     return ready >= bufferBytes * 3 / 4 || playbackEnd.load() != 0;
 }
 
 int MusicDownload::read(uint8_t* dest, size_t size) {
-#if MUSIC_ONLY
     const bool fromCardBuffer = readAheadStarted && readingCard.load();
     if (fromCardBuffer) {
         // The reader publishes EOF only after queuing its final bytes from the card.
@@ -177,14 +169,29 @@ int MusicDownload::read(uint8_t* dest, size_t size) {
             return count < 0 && !result ? 0 : count;
         }
     }
-#endif
     // Read EOF before the queue. The producer publishes it only after its final send.
     const int result = playbackEnd.load();
     const size_t count = xStreamBufferReceive(playback, dest, size, 0);
     return count ? int(count) : result;
 }
 
-#if MUSIC_ONLY
+bool MusicDownload::seek(uint32_t positionMs, uint32_t durationMs, uint32_t& skipMs) {
+    std::lock_guard<std::mutex> lock(sourceLock);
+    const uint32_t total = totalBytes.load();
+    if (!canSeek() || !total || positionMs > musicBufferedSeekLimit(durationMs, receivedBytes.load(), total, tagBytes())) {
+        return false;
+    }
+    uint32_t offset;
+    if (!cache->seekDownload(positionMs, durationMs, total, offset, skipMs)) {
+        return false;
+    }
+    // The reader and decoder both use non-blocking queue operations.
+    xStreamBufferReset(playback);
+    cardReadOffset = offset;
+    cardPlaybackEnd.store(0);
+    return true;
+}
+
 void MusicDownload::readAheadTask(void* argument) {
     auto& download = *static_cast<MusicDownload*>(argument);
     trackTaskStack(ReadAheadStackBytes);
@@ -211,9 +218,7 @@ void MusicDownload::fillPlaybackFromCard() {
             const size_t available = receivedBytes.load() - cardReadOffset;
             if (result && !available) {
                 cardPlaybackEnd.store(result);
-                return;
-            }
-            if (available && space) {
+            } else if (available && space) {
                 const int count = readCardAudio(block, std::min({sizeof(block), space, available}));
                 if (count < 0) {
                     return;
@@ -223,7 +228,7 @@ void MusicDownload::fillPlaybackFromCard() {
                 }
             }
         }
-        delay(4);
+        delay(cardPlaybackEnd.load() ? 15 : 4);
     }
 }
 
@@ -259,14 +264,14 @@ bool MusicDownload::fallbackFromCard() {
 
 void MusicDownload::publishCache() {
     if (cache && !cacheFinalized) {
+        const uint32_t started = millis();
         const bool saved = cache->completeDownload(musicCacheLimit());
         cacheFinalized = true;
         failed.store(!saved);
-        diagLogf("CACHE completed bytes=%u saved=%d", received(), int(saved));
+        diagLogf("CACHE completed bytes=%u saved=%d duration=%ums", received(), int(saved), millis() - started);
         Serial.printf("Music download complete: %u bytes, cached=%d\n", received(), int(saved));
     }
 }
-#endif
 
 int MusicDownload::readNetwork(uint8_t* dest, size_t size) {
     const uint32_t length = totalBytes.load();
@@ -292,6 +297,46 @@ int MusicDownload::readNetwork(uint8_t* dest, size_t size) {
     return millis() - lastDataAt >= StallMs ? -2 : 0;
 }
 
+int MusicDownload::readAndCache(uint8_t* block, size_t size) {
+    const int count = readNetwork(block, size);
+    if (count > 0) {
+        largestNetworkRead = std::max(largestNetworkRead, uint32_t(count));
+        largeNetworkReads += size_t(count) > CardFallbackBlock;
+        if (!cache->append(block, count)) {
+            return CacheWriteFailed;
+        }
+        const size_t offset = receivedBytes.load();
+        if (offset < sizeof(id3Header)) {
+            const size_t headerBytes = std::min<size_t>(count, sizeof(id3Header) - offset);
+            memcpy(id3Header + offset, block, headerBytes);
+            if (offset + headerBytes == sizeof(id3Header)) {
+                id3Bytes.store(mp3TagBytes(id3Header));
+            }
+        }
+    }
+    return count;
+}
+
+// Keep the large allocation out of the frames that reopen TLS or browse music.
+__attribute__((noinline)) int MusicDownload::readLargeCachedBlock() {
+    uint8_t block[CardReadBlock];
+    return readAndCache(block, sizeof(block));
+}
+
+__attribute__((noinline)) int MusicDownload::readSmallCachedBlock() {
+    uint8_t block[CardFallbackBlock];
+    return readAndCache(block, sizeof(block));
+}
+
+__attribute__((noinline)) int MusicDownload::readPlaybackBlock() {
+    uint8_t block[ReadBlock];
+    const int count = readNetwork(block, sizeof(block));
+    if (count > 0) {
+        xStreamBufferSend(playback, block, count, 0);
+    }
+    return count;
+}
+
 void MusicDownload::closeMedia() {
     net.stop();
     http.end();
@@ -306,7 +351,13 @@ bool MusicDownload::resumeMedia(uint32_t position) {
             finalMediaUrl = "";
         }
         const String& url = !finalMediaUrl.isEmpty() ? finalMediaUrl : mediaUrl;
+        const uint32_t openStarted = millis();
         const int status = openYandexMedia(net, http, url, position, &finalMediaUrl);
+        const uint32_t openMs = millis() - openStarted;
+        diagLogf("MEDIA open ms=%u status=%d pos=%u heap=%u max=%u", openMs, status,
+                 position, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+        Serial.printf("MEDIA open ms=%u status=%d pos=%u heap=%u max=%u\n", openMs, status,
+                      position, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
         uint32_t fullSize = 0;
         if (status == 206 && position && mediaRangeStartsAt(http, position, fullSize)
             && (!length || fullSize == fullLength)) {
@@ -369,7 +420,6 @@ void MusicDownload::serviceBrowse() {
         setMusicBrowseBuffering(false);
         return;
     }
-#if MUSIC_ONLY
     if (mode == MusicBrowseMode::Offline) {
         setMusicBrowseBuffering(false);
         runMusicBrowse(mode);
@@ -379,13 +429,14 @@ void MusicDownload::serviceBrowse() {
         setMusicBrowseBuffering(false);
         return;
     }
-#endif
+    // The TLS pool reserves contiguous I/O buffers for both the control call and the
+    // media reopen, so lists no longer need to wait for the whole download to finish.
+    // The audio-ahead reserve gate below keeps playback continuous during the brief pause.
     if (!confirmed.load() || !readyToDecode()) {
         setMusicBrowseBuffering(true);
         return;
     }
 
-#if MUSIC_ONLY
     if (readingCard.load()) {
         uint32_t ahead;
         {
@@ -395,37 +446,40 @@ void MusicDownload::serviceBrowse() {
                 ahead += xStreamBufferBytesAvailable(playback);
             }
         }
-        if (ahead < browseReserveBytes) {
+        const uint32_t reserve = mode == MusicBrowseMode::Reaction
+            ? uint64_t(browseReserveBytes) * CardReactionReserveMs / CardBrowseReserveMs
+            : browseReserveBytes;
+        if (ahead < reserve) {
             setMusicBrowseBuffering(true);
             return;
         }
-        diagLogf("BROWSE using %u buffered bytes (target %u)", ahead, browseReserveBytes);
+        diagLogf("BROWSE using %u buffered bytes (target %u)", ahead, reserve);
     }
-#endif
     setMusicBrowseBuffering(false);
-#if !MUSIC_ONLY
-    if (mode == MusicBrowseMode::Likes && ESP.getMaxAllocHeap() >= 48u * 1024u
-        && runMusicBrowse(mode, true)) {
-        return;
-    }
-#endif
+    const uint32_t started = millis();
+    const uint32_t missesBefore = readAheadMisses;
+    // Close the media socket so only one TLS session is live; the pool guarantees the
+    // control call a contiguous I/O buffer (no -32512 fragmentation failure). The decoder
+    // keeps playing from the read-ahead buffer / SD cache during the brief pause.
     pauseForNetwork();
     runMusicBrowse(mode);
     resumeAfterNetwork();
+    const uint32_t elapsed = millis() - started;
+    const uint32_t misses = readAheadMisses - missesBefore;
+    diagLogf("CONTROL mode=%d ms=%u misses=%u pool=%u heap=%u max=%u", int(mode), elapsed, misses,
+             unsigned(tlsPoolUsedSlots()), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    Serial.printf("CONTROL mode=%d ms=%u misses=%u pool=%u heap=%u max=%u\n", int(mode), elapsed, misses,
+                  unsigned(tlsPoolUsedSlots()), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 }
 
 bool MusicDownload::pump() {
     if (stopping.load() || replyAudioCancelled() || playbackEnd.load()) {
         return false;
     }
-#if MUSIC_ONLY
     const bool cached = readingCard.load();
     if (cached && cardReadFailed.load()) {
         return fallbackFromCard();
     }
-#else
-    constexpr bool cached = false;
-#endif
     const size_t space = xStreamBufferSpacesAvailable(playback);
     // A paused or slow decoder can fill the queue. This is backpressure, not a CDN stall.
     if (!cached && space < ReadBlock) {
@@ -433,41 +487,24 @@ bool MusicDownload::pump() {
         serviceBrowse();
         return true;
     }
-#if MUSIC_ONLY
-    uint8_t block[CardReadBlock];
-    const int count = readNetwork(block, cached ? sizeof(block) : ReadBlock);
-#else
-    // Let a temporarily busy card catch up before reading another network block.
-    const uint32_t now = millis();
-    if (xStreamBufferBytesAvailable(playback) >= ReadBlock * 3 && !cache.hasRoom(ReadBlock)) {
-        if (!cacheWaitAt) {
-            cacheWaitAt = now;
+    int count;
+    if (cached) {
+        if (!networkReadLimit) {
+            const auto stackFrame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+            const auto stackBase = reinterpret_cast<uintptr_t>(pxTaskGetStackStart(nullptr));
+            const bool room = stackFrame >= stackBase + CardReadBlock + NetworkStackReserve;
+            networkReadLimit = room ? CardReadBlock : CardFallbackBlock;
+            diagLogf("MEDIA cache read limit=%u bytes", unsigned(networkReadLimit));
         }
-        if (now - cacheWaitAt < 180) {
-            lastDataAt = now;
-            return true;
+        count = networkReadLimit == CardReadBlock ? readLargeCachedBlock() : readSmallCachedBlock();
+        if (count == CacheWriteFailed) {
+            return fallbackFromCard();
         }
     } else {
-        cacheWaitAt = 0;
+        count = readPlaybackBlock();
     }
-    uint8_t block[ReadBlock];
-    const int count = readNetwork(block, sizeof(block));
-#endif
     if (count > 0) {
-#if MUSIC_ONLY
-        if (cached) {
-            if (!cache->append(block, count)) {
-                return fallbackFromCard();
-            }
-        } else {
-            xStreamBufferSend(playback, block, count, 0);
-        }
         receivedBytes.fetch_add(count);
-#else
-        xStreamBufferSend(playback, block, count, 0);
-        receivedBytes.fetch_add(count);
-        cache.append(block, count);
-#endif
     } else if (count < 0) {
         if (count == -2) {
             diagLogf("MEDIA interrupted byte=%u/%u heap=%u max=%u", received(), total(),
