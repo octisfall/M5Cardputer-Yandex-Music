@@ -6,9 +6,19 @@ Unofficial Yandex Music client for M5Cardputer / ESP32 (Arduino, PlatformIO): li
 My Wave and like/dislike — MP3 streamed straight from the Yandex CDN on the microcontroller.
 Extracted from the author's Hermes M5Cardputer firmware and packaged as a reusable library.
 
-![Liked tracks, now playing and My Wave screens](docs/screens.png)
+![Cardputer screens showing playback, liked tracks, My Wave, offline playback, search and artist results](docs/screens.png)
 
-<sub>The player of the originating firmware — liked tracks · now playing · My Wave (rendered from its drawing code).</sub>
+<sub>240×135 screen renders generated from the Cardputer firmware’s drawing code using sample tracks.</sub>
+
+## Standalone Cardputer firmware
+
+Build the complete player with the `music` PlatformIO profile in [firmware/cardputer](firmware/cardputer).
+See the [build and launcher instructions](firmware/cardputer/docs/STANDALONE.md) for the
+`yandex` slot, keyboard controls, and FAT32 microSD cache.
+
+- Press `F` to search. `Tab` switches between English and Russian while typing, and between tracks and artists in the results or liked library. Press `Enter` on an artist to open their tracks.
+- Press `,` or `/` to skip, or hold either key to seek. `R` likes a track and `D` dislikes it. The progress bar shows how much audio has downloaded to microSD.
+- Press `I` to show key hints, or open `S` → **Токен Яндекса** to configure your account.
 
 ## Features
 

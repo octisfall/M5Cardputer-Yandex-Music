@@ -89,6 +89,4 @@ bool replyAudioCancelled() { return g_cancel; }
 
 ## Screen renders
 
-`docs/screens.png` (and the individual `screen-*.png`) reproduce the music pages of the
-originating Hermes firmware — liked tracks, now playing, My Wave — from its drawing code:
-240×135, `MusicTheme` (yellow) and `WaveTheme` (purple), the 28×28 logo from `music_logo.h`.
+`docs/screens.png` combines six 240×135 renders from the standalone firmware with sample data. It shows online playback, liked tracks, My Wave (purple), offline playback (red), Cyrillic search input and artist results. The gray part of the playback bar shows the downloaded portion of the track.
