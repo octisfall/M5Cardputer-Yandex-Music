@@ -8,6 +8,13 @@ bool clearMusicCache();
 uint32_t musicCacheUsedMB();
 bool hasCachedMusic();
 uint32_t cachedMusicBytes(const String& id);
+#if MUSIC_ONLY
+namespace lgfx { inline namespace v1 { class LGFXBase; } }
+constexpr size_t MaxMusicCoverBytes = 6144;
+bool hasMusicCover(const String& id);
+bool storeMusicCover(const String& id, const std::vector<uint8_t>& image);
+bool drawMusicCover(const String& id, lgfx::LGFXBase& display, int x, int y, int size);
+#endif
 
 // Resuming deeper than the threshold into a track jumps to an estimated byte position instead of
 // decoding (or downloading) its whole beginning silently.

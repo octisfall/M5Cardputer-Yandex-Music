@@ -1,96 +1,56 @@
 <img src="docs/logo.png" width="56" align="right">
 
-# M5Cardputer-Yandex-Music
+# Yandex Music for M5Cardputer
 
-Unofficial Yandex Music client for M5Cardputer / ESP32 (Arduino, PlatformIO): liked tracks, search,
-My Wave and like/dislike — MP3 streamed straight from the Yandex CDN on the microcontroller.
-Extracted from the author's Hermes M5Cardputer firmware and packaged as a reusable library.
+**English** · [Русский](README.ru.md) · [Download v0.1.0](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.0)
 
-![Cardputer screens showing playback, liked tracks, My Wave, offline playback, search and artist results](docs/screens.png)
+Play your favorites, search for artists or start My Wave from the Cardputer keyboard. Audio streams directly over Wi-Fi. With a FAT32 microSD card, the player saves tracks and covers for offline listening. No companion server is required.
 
-<sub>240×135 screen renders generated from the Cardputer firmware’s drawing code using sample tracks.</sub>
+![Player](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.0/01-player.png)
+![Favorites](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.0/02-favorites.png)
+![Settings](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.0/04-settings-en.png)
 
-## Standalone Cardputer firmware
+*Screen renders with sample tracks, shown at twice the device resolution.*
 
-Build the complete player with the `music` PlatformIO profile in [firmware/cardputer](firmware/cardputer).
-See the [build and launcher instructions](firmware/cardputer/docs/STANDALONE.md) for the
-`yandex` slot, keyboard controls, and FAT32 microSD cache.
+## Install with M5Launcher
 
-- Press `F` to search. `Tab` switches between English and Russian while typing, and between tracks and artists in the results or liked library. Press `Enter` on an artist to open their tracks.
-- Press `,` or `/` to skip, or hold either key to seek. `R` likes a track and `D` dislikes it. The progress bar shows how much audio has downloaded to microSD.
-- Press `I` to show key hints, or open `S` → **Токен Яндекса** to configure your account.
+You need a Cardputer or Cardputer ADV with M5Launcher (tested with 3.0.0) and an active Yandex Music subscription for streaming.
 
-## Features
+1. Copy [Yandex-Music-0.1.bin](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.0/Yandex-Music-0.1.bin) to a FAT32 microSD card. The release includes SHA256SUMS for verification.
+2. Open **SD** in M5Launcher and select the file. Create a separate app slot of at least `0x1A0000` bytes or update the existing Yandex Music slot. Choosing another app's slot will overwrite it.
+3. Launch the player. Press **Esc**, move with `;` and `.`, then press **Enter** on **Wi-Fi**. Select your network and enter the password. **Language** switches between English and Russian.
 
-- OAuth token kept in NVS; liked tracks (pages of 12, cached 30 min), search (24 results), My Wave radio.
-- Like / dislike with list bookkeeping; My Wave feedback (skips under 3 s are not reported).
-- Signed media URLs, HTTP 308 redirects, Range requests, automatic URL refresh on expiry.
-- ArduinoJson streaming filters; TLS headroom helpers for tight heaps.
-- Depends only on Arduino-ESP32 and ArduinoJson 7; one optional cancellation hook.
+## Link your account
 
-## Install
+If **Esc → Yandex token** already shows **Set**, try **4** to open favorites. Otherwise, run these commands from the repository root on your computer with Python 3 in a virtual environment.
 
-ESP32 with Arduino-ESP32 (tested on ESP32-S3 / M5Cardputer, core 2.0.16 — the example fits in ~46 KB RAM,
-no PSRAM), PlatformIO, a Yandex Music account. In your `platformio.ini`:
-
-```ini
-lib_deps =
-    https://github.com/octisfall/M5Cardputer-Yandex-Music.git
-    bblanchon/ArduinoJson@^7.4.2
+```sh
+python -m pip install -r bridge/requirements-music.txt
+python bridge/music.py token.txt
 ```
 
-## Token
+Open the URL printed by the script and enter the pairing code. Once authorized, the script saves the **access token** in `token.txt`.
 
-The device never runs the OAuth dance — paste a token once, it is stored in NVS:
+- Enter the file contents under **Esc → Yandex token** and press **Enter**. Alternatively, send `YANDEX <access_token>` over USB serial at 115200 baud with an LF line ending. Wait for `Yandex token stored`.
+- Treat the token like a password. Keep it out of screenshots and logs. The device saves it in NVS. Press **Tab** in the token editor to remove it. Delete the local file when you no longer need it.
 
-```bash
-pip install -r bridge/requirements-music.txt   # yandex-music==3.2.2
-python bridge/music.py token.txt               # device-code login → token.txt
-```
+## Keyboard
 
-```cpp
-saveYandexToken(token);   // 1..384 printable ASCII chars
-```
+| Keys | Action |
+| --- | --- |
+| `1` / `2` | Toggle My Wave / open downloads |
+| `3` / `4` / `5` | Search / favorites / cycle quality (128, 192, 320 kbps) |
+| `Tab` | Switch input language while typing, or switch tracks and artists in results and favorites |
+| `Enter` | Open an artist, play a selection or pause/resume playback |
+| `,` / `/` | Tap for previous/next track. Hold to seek and release to apply |
+| `;` / `.` | Raise/lower volume in the player, move up/down in lists |
+| `R` / `D` | Like / dislike the current track |
+| `H` / `I` / `Esc` | Player / key hints / settings |
 
-`token.txt` is git-ignored. Treat the token like a password.
+**Offline playback.** In **Esc → Cache size**, choose a nonzero limit with `,` or `/`. Play a track online and wait for the cache checkmark. Press **2** to find completed tracks. Older tracks and covers are removed as the cache fills. Pressing **Enter** twice on **Cache size** clears the cache.
 
-## Quick start
+## Build and development
 
-```cpp
-#include "yandex_music.h"
+[Build the standalone firmware](firmware/cardputer/docs/STANDALONE.md) · [Arduino library and example](docs/LIBRARY.md) · [API](docs/API.md) · [MIT license](LICENSE)
 
-LikedTrack track; uint32_t durationMs = 0; String url;
-// liked track #0 at 192 kbps (MusicBitrates = {128, 192, 320})
-if (resolveYandexTrack(0, "", 1, track, durationMs, url) != 200) return;
-
-WiFiClientSecure client; HTTPClient http;
-if (openYandexTrackMedia(client, http, url, track.id, 1) == 200) {
-    Stream* mp3 = http.getStreamPtr();   // feed this to your MP3 decoder
-    // ...
-    http.end();
-}
-```
-
-A complete sketch — token entry over serial, liked tracks, search, a stream throughput probe and a
-My Wave session — lives in [`examples/minimal`](examples/minimal):
-
-```bash
-cd examples/minimal            # set WIFI_SSID / WIFI_PASS in platformio.ini
-pio run -t upload && pio device monitor
-```
-
-## API
-
-Every call returns an HTTP-like status: `200` ok, `401` no / bad token, `403` no access, `409` track
-unavailable, `422` no liked tracks, `429` too soon, `502` network / TLS / JSON, `503` cancelled.
-Full reference — browse, resolve, stream, reactions, memory, cancellation hook, bridge:
-[docs/API.md](docs/API.md).
-
-## Disclaimer
-
-Unofficial community client, not affiliated with Yandex. It talks to the private Yandex Music web API,
-which may change without notice. Streaming requires an active Yandex Music subscription.
-
-## License
-
-[MIT](LICENSE)
+This independent project uses a private Yandex Music API that can change without notice. It is not affiliated with Yandex.

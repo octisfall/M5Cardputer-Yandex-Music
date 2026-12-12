@@ -429,6 +429,12 @@ void MusicDownload::serviceBrowse() {
         setMusicBrowseBuffering(false);
         return;
     }
+    // A cover never reopens the media socket: the audio buffer is too small to cover two TLS
+    // handshakes, so the sync loop fetches it after the download finishes.
+    if (mode == MusicBrowseMode::Cover) {
+        setMusicBrowseBuffering(false);
+        return;
+    }
     // The TLS pool reserves contiguous I/O buffers for both the control call and the
     // media reopen, so lists no longer need to wait for the whole download to finish.
     // The audio-ahead reserve gate below keeps playback continuous during the brief pause.
@@ -446,7 +452,7 @@ void MusicDownload::serviceBrowse() {
                 ahead += xStreamBufferBytesAvailable(playback);
             }
         }
-        const uint32_t reserve = mode == MusicBrowseMode::Reaction
+        const uint32_t reserve = mode == MusicBrowseMode::Reaction || mode == MusicBrowseMode::Cover
             ? uint64_t(browseReserveBytes) * CardReactionReserveMs / CardBrowseReserveMs
             : browseReserveBytes;
         if (ahead < reserve) {

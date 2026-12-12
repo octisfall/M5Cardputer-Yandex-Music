@@ -31,6 +31,11 @@ uint32_t reactionRequestedAt = 0;
 bool reactionReady = false;
 bool removeReaction = false;
 YandexReactionResult reactionResult;
+#if MUSIC_ONLY
+String coverId, coverUri;
+bool coverPending = false;
+bool coverReady = false;
+#endif
 }
 
 uint32_t requestMusicBrowse(MusicBrowseMode mode, const String& query, int offset) {
@@ -100,8 +105,38 @@ MusicBrowseMode pendingMusicBrowse() {
     if (pending.mode == MusicBrowseMode::Offline) {
         return pending.mode;
     }
-    return reactionAction != TrackReaction::Unknown ? MusicBrowseMode::Reaction : pending.mode;
+    if (reactionAction != TrackReaction::Unknown) {
+        return MusicBrowseMode::Reaction;
+    }
+#if MUSIC_ONLY
+    if (pending.mode == MusicBrowseMode::None && coverPending) {
+        return MusicBrowseMode::Cover;
+    }
+#endif
+    return pending.mode;
 }
+
+#if MUSIC_ONLY
+void requestMusicCover(const String& id, const String& uri) {
+    std::lock_guard<std::mutex> lock(browseLock);
+    coverId = id;
+    coverUri = uri;
+    coverReady = false;
+    coverPending = !id.isEmpty();
+    if (coverPending) {
+        wakeMusicNetwork();
+    }
+}
+
+bool takeMusicCover(const String& id) {
+    std::lock_guard<std::mutex> lock(browseLock);
+    if (coverId != id || !coverReady) {
+        return false;
+    }
+    coverReady = false;
+    return true;
+}
+#endif
 
 void setMusicBrowseBuffering(bool buffering) {
     browseBuffering.store(buffering);
@@ -124,6 +159,34 @@ bool musicMediaActive() {
 }
 
 bool runMusicBrowse(MusicBrowseMode allowed, bool cachedLikesOnly) {
+#if MUSIC_ONLY
+    if (allowed == MusicBrowseMode::Cover) {
+        String id, uri;
+        {
+            std::lock_guard<std::mutex> lock(browseLock);
+            if (!coverPending) {
+                return false;
+            }
+            id = coverId;
+            uri = std::move(coverUri);
+            coverPending = false;
+        }
+        bool saved = hasMusicCover(id);
+        if (saved) {
+            Serial.println("Music cover opened from microSD cache");
+        } else if (WiFi.status() == WL_CONNECTED && !replyAudioCancelled()) {
+            std::vector<uint8_t> image;
+            saved = fetchYandexCover(id, std::move(uri), image) && storeMusicCover(id, image);
+        }
+        if (saved) {
+            std::lock_guard<std::mutex> lock(browseLock);
+            if (coverId == id) {
+                coverReady = true;
+            }
+        }
+        return true;
+    }
+#endif
     if (allowed == MusicBrowseMode::Reaction) {
         String id;
         TrackReaction action;

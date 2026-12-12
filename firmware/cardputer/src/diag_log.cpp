@@ -20,16 +20,24 @@ constexpr const char* LogMountPath = "/spiffs";
 constexpr size_t RingBytes = 2048;
 constexpr size_t MaxLogBytes = 512u * 1024u;
 constexpr uint32_t DiagStackBytes = 8192;
+// Under the M5Launcher partition table the spiffs area is blank, so the mount
+// fails with SPIFFS_ERR_PROBE_NOT_A_FS. The background task wakes every 2 s;
+// probe such a partition at most once a minute instead of on every wake.
+constexpr uint32_t MountRetryMs = 60000;
 
 char ring[RingBytes];
 size_t ringUsed = 0;
 portMUX_TYPE ringMux = portMUX_INITIALIZER_UNLOCKED;
 bool fsReady = false;
 volatile bool flushNow = false;
+uint32_t retryAtMs = 0;
 
-bool beginLogFs() {
+bool beginLogFs(bool explicitRequest = false) {
     if (fsReady) {
         return true;
+    }
+    if (!explicitRequest && static_cast<int32_t>(millis() - retryAtMs) < 0) {
+        return false;
     }
     if (SPIFFS.begin(false, LogMountPath)) {
         fsReady = true;
@@ -37,6 +45,7 @@ bool beginLogFs() {
     }
     // Never format here: a 1.5 MB format can trip the task watchdog at boot.
     // The 0x670000 partition is prepared with an empty mkspiffs image.
+    retryAtMs = millis() + MountRetryMs;
     static bool reported = false;
     if (!reported) {
         reported = true;
@@ -169,7 +178,7 @@ void diagLogDump() {
     // The user asked for the log explicitly: persist the ring even if audio is
     // playing, otherwise the interesting lines would still be in RAM.
     flushRing();
-    if (!beginLogFs()) {
+    if (!beginLogFs(true)) {
         Serial.println("Diag: no filesystem");
         return;
     }
@@ -192,7 +201,7 @@ void diagLogDump() {
 }
 
 void diagLogStatus() {
-    if (!beginLogFs()) {
+    if (!beginLogFs(true)) {
         Serial.println("Diag: no filesystem");
         return;
     }
@@ -206,7 +215,7 @@ void diagLogStatus() {
 }
 
 void diagLogClear() {
-    if (!beginLogFs()) {
+    if (!beginLogFs(true)) {
         return;
     }
     SPIFFS.remove(LogPath);

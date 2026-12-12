@@ -1,27 +1,44 @@
-# Yandex Music — отдельная прошивка (`env:music`)
+# Standalone firmware · Отдельная прошивка
 
-Тот же плеер, что внутри Hermes, но без ассистента, моста и диктофона. Ставится
-лаунчером (M5Launcher) в собственный слот рядом с Hermes; Hermes не трогается.
+[Installation and controls](../../../README.md) · [Установка и управление](../../../README.ru.md)
 
-## Сборка
+## PlatformIO
 
+From the repository root, build the standalone player with the following commands.
+Выполните из корня репозитория для сборки отдельного плеера.
+
+```sh
+cd firmware/cardputer
+pio run -e music
 ```
-pio run -e music           # → .pio/build/music/firmware.bin
+
+Install `.pio/build/music/firmware.bin` with M5Launcher in a separate `0x1A0000` byte slot.
+The `music` profile defines `MUSIC_ONLY=1` and checks the image size. A direct upload can replace the launcher.
+Send `LAUNCHER` over USB serial (115200, LF) to return to the menu.
+
+Установите `.pio/build/music/firmware.bin` через M5Launcher в отдельный раздел размером `0x1A0000` байт.
+Профиль `music` задаёт `MUSIC_ONLY=1` и проверяет размер прошивки. Прямая загрузка на плату может перезаписать лаунчер.
+Команда `LAUNCHER` по USB (115200, LF) возвращает в меню.
+
+## Verify v0.1.0 · Проверка v0.1.0
+
+The compiler embeds SDK paths in the image. For the original paths on macOS, use the command below with the default PlatformIO directory.
+Компилятор сохраняет пути SDK в прошивке. Чтобы воспроизвести пути релиза на macOS со стандартным каталогом PlatformIO, выполните команды из `firmware/cardputer`.
+
+```sh
+PLATFORMIO_BUILD_FLAGS="-fmacro-prefix-map=$HOME/.platformio=/private/tmp/cardputer-music-refresh-20261205/pio-core" pio run -e music
+shasum -a 256 .pio/build/music/firmware.bin
 ```
 
-Отличия от обычной сборки собраны под `#if MUSIC_ONLY`:
+SHA-256 · 1 685 840 bytes / байт
 
-- `platformio.ini`: `[env:music]` добавляет `-DMUSIC_ONLY=1`, слот `custom_slot_size = 0x1A0000`
-  (образ около 1,66 МБ, запас около 43 КБ для обновлений через `flash overwrite`).
-- Домашний экран Hermes заменён на экран «Yandex Music» (`Page::MusicHome`): версия, токен,
-  Wi-Fi и подсказки клавиш. При включении сразу открывается плеер, а когда Wi-Fi подключится
-  и токен задан — список «Мне нравится».
-- Мост не опрашивается: в `network.cpp` токен моста принудительно пустой.
-- Выход в лончер: `Enter` на домашнем экране или серийная команда `LAUNCHER` — короткий
-  deep sleep (`esp_sleep_enable_timer_wakeup` + `esp_deep_sleep_start`); загрузчик лончера
-  открывает меню после пробуждения из deep sleep.
-- Токен Яндекс Музыки хранится в той же NVS-записи (`yandex-music`/`token`), что и в Hermes,
-  поэтому достаточно ввести его один раз в любой из прошивок.
+```text
+82cdc3d362c020b1550d7dbf9a71530bce7a2af972fbc4420511d8502bdb21b7
+```
+
+## microSD cache
+
+The player streams into `/hermes-music/download.part` while decoding buffered audio. Completed tracks use `<id>.mp3c` with adjacent `<id>.cover` files. Interrupted downloads are discarded. The SD and TLS build scripts patch local build copies and leave the SDK intact.
 
 ## Кэш на microSD
 
@@ -71,34 +88,3 @@ pio run -e music           # → .pio/build/music/firmware.bin
 
 3. **Веб-интерфейс лончера** (устройство и компьютер в одной Wi-Fi сети): страница лончера →
    загрузка файла `.bin`.
-
-## Клавиши
-
-| Экран | Клавиша | Действие |
-|---|---|---|
-| Домашний | `Enter` | выход в лончер |
-| Домашний | `W` | Wi-Fi сети |
-| Плеер | `S` | настройки кэша, эквалайзера и токена Яндекс Музыки |
-| Домашний | `Esc` / `` ` `` | плеер |
-| Плеер | `L` | «Мне нравится», `F` — поиск, `W` — «Моя волна», `C` — «Скачанное» |
-| Плеер | `Q` | качество (128/192/320) |
-| Плеер | `Enter` | пауза/продолжить, `,` `/` — предыдущий/следующий, `;` `.` — громкость |
-| Плеер | удерживать `,` / `/` | перемотка. Новая позиция применяется при отпускании клавиши |
-| Плеер | `R` / `D` | лайк / дизлайк |
-| Ввод запроса | `Tab` | сменить раскладку РУС / АНГ |
-| «Мне нравится» / результаты | `Tab` | переключить треки и исполнителей |
-| Список исполнителей | `Enter` | открыть треки выбранного исполнителя |
-| Плеер | `I` | переключить иконки и подсказки клавиш |
-| Настройки | `;` `.`, затем `Enter` | выбрать и открыть пункт **Токен Яндекса** |
-| Любой | `H` | домашний экран |
-
-Во время загрузки трека перемотка вперёд оставляет примерно две секунды уже загруженного аудио. Серая часть полосы показывает, сколько аудио записано на microSD.
-
-## Что проверить после установки
-
-- Статус по серийному порту: команда `?` → `Flash: ... bytes app partition` должно быть
-  `1703936 bytes` (слот `yandex`, 0x1A0000).
-- После установки лончер делает плеер загрузочным по умолчанию: при включении во время
-  заставки нажмите клавишу, чтобы выбрать Hermes, или просто ждите — откроется плеер.
-- Для офлайн-кэша нужна microSD в FAT32. Доступ к токену и настройкам Wi-Fi требуется
-  только на устройстве.

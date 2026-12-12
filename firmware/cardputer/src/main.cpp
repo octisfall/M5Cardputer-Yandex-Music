@@ -102,11 +102,7 @@ uint32_t lastCaptureAt = 0;
 uint32_t micStartedAt = 0;
 bool warmingUp = false;
 bool micReady = false;
-enum class Page { Home, History, Notifications, Settings, Themes, Wifi, NetworkName, Password, Reply, TextInput, Phrases, Help, Shade, Voice, Music, Monitor, WirelessDisk,
-#if MUSIC_ONLY
-    MusicHome,
-#endif
-};
+enum class Page { Home, History, Notifications, Settings, Themes, Wifi, NetworkName, Password, Reply, TextInput, Phrases, Help, Shade, Voice, Music, Monitor, WirelessDisk };
 Page page = Page::Home;
 DiskState shownDiskState = DiskState::Closed;
 Page wifiBackPage = Page::Home;
@@ -206,6 +202,31 @@ bool trackRemovedFromLikes = false;
 int8_t musicEq[6] = {0, 0, 0, 0, 0, 0};
 uint8_t musicEqSelection = 0;
 uint8_t musicSettingsSelection = 0;
+#if MUSIC_ONLY
+constexpr int MusicWifiSetting = 3;
+constexpr int MusicLanguageSetting = 4;
+constexpr int MusicSettingsCount = 5;
+constexpr bool PlayThroughFavorites = true;
+constexpr char MusicWaveKey = '1', MusicOfflineKey = '2', MusicSearchKey = '3', MusicLikesKey = '4', MusicQualityKey = '5';
+bool favoritesWaitingForWifi = false;
+constexpr int MusicCoverX = 11, MusicCoverY = 52, MusicCoverSize = 36;
+String musicCoverId;
+bool musicCoverReady = false;
+bool musicCoverRequestedOnline = false;
+bool musicCoverOnPanel = false;
+bool musicRussian = false;
+#else
+constexpr int MusicSettingsCount = 3;
+constexpr bool PlayThroughFavorites = false;
+constexpr char MusicWaveKey = 'w', MusicOfflineKey = 'c', MusicSearchKey = 'f', MusicLikesKey = 'l', MusicQualityKey = 'q';
+#endif
+const char* musicText(const char* english, const char* russian) {
+#if MUSIC_ONLY
+    return musicRussian ? russian : english;
+#else
+    return russian;
+#endif
+}
 uint8_t musicBassLevel = 0;
 String pendingReactionTrack;
 bool pendingReactionRead = false;
@@ -231,7 +252,7 @@ uint32_t musicBrowseStarted = 0;
 constexpr uint32_t MusicBrowseTimeoutMs = 15000;
 const char* browseNotice = "";
 bool browseBufferingShown = false;
-const char ReconnectingNotice[] = "Переподключаюсь…";
+const char* reconnectingNotice() { return musicText("Reconnecting…", "Переподключаюсь…"); }
 const char* browseError = "";
 bool russianMusicSearch = false;
 String musicQuery;
@@ -312,6 +333,10 @@ String clockText();
 String sanitizeEmoji(const String& text);
 void drawVoice();
 void clearMusicBrowse();
+void showMusic();
+#if MUSIC_ONLY
+void openFavoriteTracks();
+#endif
 void applyVolume();
 bool prepareMic();
 void stopMic();
@@ -353,6 +378,12 @@ struct ScreenRegion {
 ScreenRegion dirtyRegion{};
 
 const Theme& activeTheme() {
+#if MUSIC_ONLY
+    if (page == Page::Wifi || page == Page::NetworkName
+        || page == Page::Password || (page == Page::Music && musicView != MusicView::Player)) {
+        return MusicTheme;
+    }
+#endif
     if (page != Page::Music) {
         return Themes[themeIndex];
     }
@@ -489,6 +520,9 @@ void presentFrame() {
         dirtyRegion = {0, 0, display.width(), display.height()};
     }
     const bool background = dirtyRegion.right > dirtyRegion.left;
+#if MUSIC_ONLY
+    bool retryCover = false;
+#endif
     const auto overlaps = [background](int left, int top, int right, int bottom) {
         return background && dirtyRegion.left < right && dirtyRegion.right > left
             && dirtyRegion.top < bottom && dirtyRegion.bottom > top;
@@ -508,11 +542,66 @@ void presentFrame() {
         if (overlay) {
             updateFramePalette(true);
         }
-        display.setClipRect(dirtyRegion.left, dirtyRegion.top, dirtyRegion.right - dirtyRegion.left,
-                            dirtyRegion.bottom - dirtyRegion.top);
-        frameBuffer->pushSprite(0, 0);
-        display.waitDMA();
+#if MUSIC_ONLY
+        const bool coverShown = page == Page::Music && musicView == MusicView::Player && !musicKeyHints
+            && (!musicRequested || replyAudioState() != ReplyAudioState::Loading)
+            && musicCoverReady && musicCoverId == currentTrack.id;
+        const bool coverOverlaps = overlaps(MusicCoverX, MusicCoverY, MusicCoverX + MusicCoverSize, MusicCoverY + MusicCoverSize);
+#endif
+        const auto pushFrame = [&](int left, int top, int right, int bottom) {
+            display.setClipRect(left, top, right - left, bottom - top);
+            frameBuffer->pushSprite(0, 0);
+            display.waitDMA();
+        };
+#if MUSIC_ONLY
+        if (musicCoverOnPanel && coverShown && coverOverlaps) {
+            // The sprite holds a placeholder here: push around the cover so no redraw blanks it.
+            const int left = std::max(dirtyRegion.left, MusicCoverX);
+            const int top = std::max(dirtyRegion.top, MusicCoverY);
+            const int right = std::min(dirtyRegion.right, MusicCoverX + MusicCoverSize);
+            const int bottom = std::min(dirtyRegion.bottom, MusicCoverY + MusicCoverSize);
+            if (top > dirtyRegion.top) {
+                pushFrame(dirtyRegion.left, dirtyRegion.top, dirtyRegion.right, top);
+            }
+            if (bottom < dirtyRegion.bottom) {
+                pushFrame(dirtyRegion.left, bottom, dirtyRegion.right, dirtyRegion.bottom);
+            }
+            if (left > dirtyRegion.left) {
+                pushFrame(dirtyRegion.left, top, left, bottom);
+            }
+            if (right < dirtyRegion.right) {
+                pushFrame(right, top, dirtyRegion.right, bottom);
+            }
+        } else
+#endif
+        {
+            pushFrame(dirtyRegion.left, dirtyRegion.top, dirtyRegion.right, dirtyRegion.bottom);
+#if MUSIC_ONLY
+            if (coverOverlaps) {
+                musicCoverOnPanel = false;
+            }
+#endif
+        }
         display.clearClipRect();
+#if MUSIC_ONLY
+        if (!overlay && coverShown && coverOverlaps && !musicCoverOnPanel) {
+            if (drawMusicCover(musicCoverId, display, MusicCoverX, MusicCoverY, MusicCoverSize)) {
+                musicCoverOnPanel = true;
+                display.startWrite();
+                const uint32_t panel = activeTheme().panel;
+                constexpr int right = MusicCoverX + MusicCoverSize - 1;
+                constexpr int bottom = MusicCoverY + MusicCoverSize - 1;
+                display.drawPixel(MusicCoverX, MusicCoverY, panel);
+                display.drawPixel(right, MusicCoverY, panel);
+                display.drawPixel(MusicCoverX, bottom, panel);
+                display.drawPixel(right, bottom, panel);
+                display.endWrite();
+            } else {
+                // Card busy: the next frame retries, so the placeholder does not stay for good.
+                retryCover = true;
+            }
+        }
+#endif
         if (overlay) {
             updateFramePalette();
         }
@@ -524,6 +613,11 @@ void presentFrame() {
     shownLevelValue = value;
     dirtyRegion = {};
     ++framesPresented;
+#if MUSIC_ONLY
+    if (retryCover) {
+        invalidate(MusicCoverX, MusicCoverY, MusicCoverSize, MusicCoverSize);
+    }
+#endif
 }
 
 bool hasUnicode(const char* value) {
@@ -613,7 +707,7 @@ void drawStatusBar() {
         status = "Думаю…";
     } else {
 #if MUSIC_ONLY
-        status = online ? currentWifi : "Нет сети";
+        status = online ? currentWifi : musicText("Offline", "Нет сети");
 #else
         status = online ? (bridgePaired() ? currentWifi : "Нет ключа") : "Нет сети";
 #endif
@@ -1827,37 +1921,12 @@ void showNotifications() {
     Serial.println("Notifications");
 }
 
-#if MUSIC_ONLY
-constexpr const char* StandaloneVersion = "1.0";
-
-// Standalone build: the home screen is only a launcher for the player.
-void showMusicHome() {
-    page = Page::MusicHome;
-    pageFrame(nullptr);
-    auto& display = *drawTarget;
-    const auto& theme = themeColors();
-    const int width = display.width();
-    const String version = String("Отдельный плеер ") + StandaloneVersion;
-    const String token = hasYandexToken() ? "Токен задан" : "Нет токена · S — настройки";
-    const String wifi = WiFi.status() == WL_CONNECTED ? "Wi-Fi: " + currentWifi : "Wi-Fi: нет сети";
-    display.startWrite();
-    display.drawBitmap(12, 27, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
-    drawText("Яндекс Музыка", 48, 31, width - 56, 1.65, theme.heading);
-    drawText(version.c_str(), 48, 47, width - 56, 1, theme.text);
-    drawText(token.c_str(), 14, 66, width - 28, 1, theme.text);
-    drawText(wifi.c_str(), 14, 78, width - 28, 1, theme.text);
-    drawText("Esc   Плеер", 14, 94, width - 28, 1, theme.heading);
-    drawText("W     Сети Wi-Fi", 14, 106, width - 28, 1, theme.heading);
-    drawText("Enter   В лаунчер", 14, 118, width - 28, 1, theme.heading);
-    display.endWrite();
-    Serial.printf("Yandex Music standalone %s | %s\n", StandaloneVersion, wifi.c_str());
-}
-#endif
-
 void showScreen(int index) {
 #if MUSIC_ONLY
     (void)index;
-    showMusicHome();
+    page = Page::Music;
+    musicView = MusicView::Player;
+    showMusic();
     return;
 #endif
     screenIndex = ((index % ScreenCount) + ScreenCount) % ScreenCount;
@@ -1946,7 +2015,7 @@ void drawWifiRow(size_t i, size_t first) {
     const String name = wifiListName(i);
     drawText(name.c_str(), 14, y, display.width() - 56, 1, selected ? theme.accent : theme.heading);
     if (name == currentWifi) {
-        drawText("Вкл.", display.width() - 36, y, 24, 1, theme.accent);
+        drawText(musicText("On", "Вкл."), display.width() - 36, y, 24, 1, theme.accent);
     }
 }
 
@@ -1977,17 +2046,17 @@ void moveWifiSelection(int delta) {
 }
 
 void showWifi() {
-    const char* title = listSavedWifi ? "Сохранённые сети" : "Сети поблизости";
+    const char* title = listSavedWifi ? musicText("Saved networks", "Сохранённые сети") : musicText("Nearby networks", "Сети поблизости");
     pageFrame(title);
     auto& display = *drawTarget;
     const auto& theme = themeColors();
     const size_t count = wifiListCount();
     wifiSelection = count ? std::min(wifiSelection, count - 1) : 0;
     const bool overrideList = !pendingWifi.isEmpty();
-    const String status = overrideList ? "Подключаюсь…" : String(wifiMessage);
+    const String status = overrideList ? musicText("Connecting…", "Подключаюсь…") : String(wifiMessage);
     const char* message = !status.isEmpty() ? status.c_str()
-                          : scanningWifi    ? "Ищу сети…"
-                          : count == 0      ? "Сетей нет"
+                          : scanningWifi    ? musicText("Scanning…", "Ищу сети…")
+                          : count == 0      ? musicText("No networks", "Сетей нет")
                                             : "";
     display.fillRect(8, 36, display.width() - 16, 10, theme.panel);
     if (*message) {
@@ -2023,7 +2092,7 @@ void drawWifiInput() {
 
 void showWifiEntry() {
     const bool password = page == Page::Password;
-    pageFrame(password ? "Пароль Wi-Fi" : "Имя сети");
+    pageFrame(password ? musicText("Wi-Fi password", "Пароль Wi-Fi") : musicText("Network name", "Имя сети"));
     auto& display = *drawTarget;
     const auto& theme = themeColors();
     if (password) {
@@ -2039,7 +2108,7 @@ void connectSelectedWifi(const String& name) {
         wifiAttemptedAt = millis();
         wifiMessage = "";
     } else {
-        wifiMessage = "Ошибка подключения";
+        wifiMessage = musicText("Connection failed", "Ошибка подключения");
     }
     showWifi();
 }
@@ -2048,7 +2117,7 @@ void storeWifi(const String& name, const String& password) {
     page = Page::Wifi;
     failedWifi = "";
     if (!saveKnownNetwork(name, password)) {
-        wifiMessage = "Не сохранено · K — список сетей";
+        wifiMessage = musicText("Save failed · K: networks", "Не сохранено · K — список сетей");
         showWifi();
         return;
     }
@@ -2083,9 +2152,8 @@ void editWifi() {
     drawWifiInput();
 }
 
-size_t wrapReplyLine(const String& text, size_t start, size_t& end) {
+size_t wrapTextLine(const String& text, size_t start, size_t& end, int maxWidth) {
     auto& display = *drawTarget;
-    const int maxWidth = display.width() - 16;
     end = start;
     size_t lastSpace = start;
     while (end < text.length() && text[end] != '\n') {
@@ -2124,7 +2192,7 @@ int drawReplySegment(const String& text, int y, int& row, uint32_t color, int ma
     size_t start = 0;
     while (start < text.length() && y + glyphHeight <= display.height() - 6 && row < maxRows) {
         size_t end;
-        const size_t next = wrapReplyLine(text, start, end);
+        const size_t next = wrapTextLine(text, start, end, display.width() - 16);
         if (row++ >= replyOffset) {
             display.drawString(text.substring(start, end), 8, y);
             y += lineHeight;
@@ -2213,7 +2281,7 @@ ReplyLayoutPosition findReplyPosition(const String& transcript, const String& re
         size_t start = 0;
         while (start < text->length()) {
             size_t end;
-            const size_t next = wrapReplyLine(*text, start, end);
+            const size_t next = wrapTextLine(*text, start, end, drawTarget->width() - 16);
             if (position.row == targetRow || base + next > targetByte) {
                 position.byte = base + start;
                 return position;
@@ -2617,31 +2685,57 @@ void drawCachedIcon(int x, int y, uint32_t color) {
     display.drawLine(x + 3, y + 7, x + 9, y + 1, color);
 }
 
-int drawMusicLabel(const String& title, int y, int width, float maxSize, uint32_t color, bool cached = false) {
+int drawMusicLabel(const String& title, int x, int y, int width, float maxSize, uint32_t color, bool cached = false) {
     auto& display = *drawTarget;
     display.setFont(&fonts::efontJA_12);
     display.setTextSize(1);
+    const int available = width - (cached ? 12 : 0);
     const int measure = std::max(1, int(display.textWidth(title)));
-    display.setTextSize(std::max(1.0f, std::min(maxSize, float(width) / measure)));
-    const int iconSpace = cached ? 12 : 0;
+    display.setTextSize(std::max(1.0f, std::min(maxSize, float(available) / measure)));
     String label = title;
-    if (display.textWidth(label) > width - iconSpace) {
+    if (display.textWidth(label) > available) {
         do {
             size_t end = label.length() - 1;
             while (end && (uint8_t(label[end]) & 0xC0) == 0x80) {
                 --end;
             }
             label.remove(end);
-        } while (!label.isEmpty() && display.textWidth(label + "...") > width - iconSpace);
+        } while (!label.isEmpty() && display.textWidth(label + "...") > available);
         label += "...";
     }
     display.setTextColor(color);
-    display.drawString(label, 14, y);
-    const int endX = 14 + int(display.textWidth(label));
+    display.drawString(label, x, y);
+    const int endX = x + int(display.textWidth(label));
     display.setFont(&fonts::Font0);
     display.setTextSize(1);
     return endX;
 }
+
+#if MUSIC_ONLY
+void drawMusicTitle(String title, int x, int y, int width, bool cached) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    title.replace('\n', ' ');
+    title.replace('\r', ' ');
+    title.trim();
+    display.setFont(&fonts::efontJA_12);
+    display.setTextSize(1);
+    float maxSize = 1.8f;
+    if (display.textWidth(title) > width - (cached ? 12 : 0)) {
+        size_t end;
+        const size_t next = wrapTextLine(title, 0, end, width - (cached ? 12 : 0));
+        display.setTextColor(theme.heading);
+        display.drawString(title.substring(0, end), x, y);
+        title.remove(0, next);
+        y += 16;
+        maxSize = 1;
+    }
+    const int titleEnd = drawMusicLabel(title, x, y, width, maxSize, theme.heading, cached);
+    if (cached) {
+        drawCachedIcon(titleEnd + 4, y + 6, theme.accent);
+    }
+}
+#endif
 
 bool musicLoadingNow() {
     return musicRequested && replyAudioState() == ReplyAudioState::Loading;
@@ -2767,6 +2861,128 @@ void drawMusicSearchCaret() {
     invalidate(musicSearchCaretX, 58, 1, 12);
 }
 
+void drawMusicToolbar() {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.drawBitmap(8, 19, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
+#if MUSIC_ONLY
+    constexpr int BadgeWidth = 24;
+    constexpr int BadgeStep = BadgeWidth + 4;
+    constexpr int left = 8 + MusicLogoSize + 2;
+    const int right = display.width() - 4 - BadgeWidth;
+    const struct { int x; int w; } TopBadges[] = {
+        {left, BadgeWidth}, {left + BadgeStep, BadgeWidth}, {left + 2 * BadgeStep, BadgeWidth},
+        {left + 3 * BadgeStep, BadgeWidth}, {left + 4 * BadgeStep, BadgeWidth}, {right, BadgeWidth},
+    };
+#else
+    static constexpr struct { int x; int w; } TopBadges[] = {
+        {44, 26}, {74, 24}, {102, 24}, {130, 24},
+        {158, 28}, {190, 22},
+        {216, 20},
+    };
+#endif
+    for (const auto& badge : TopBadges) {
+        display.fillRoundRect(badge.x, 21, badge.w, 15, 3, theme.background);
+    }
+    const uint32_t selectedInk = uiColor(QrWhiteIndex, 0xFFFFFF);
+    const uint32_t waveInk = waveMode && musicView == MusicView::Player ? selectedInk : theme.accent;
+    const uint32_t downloadInk = musicView == MusicView::OfflineList ? selectedInk : theme.accent;
+    const uint32_t searchInk = musicView == MusicView::SearchResults || musicView == MusicView::SearchInput
+        ? selectedInk : theme.accent;
+    const uint32_t likesInk = musicView == MusicView::Library ? selectedInk : theme.accent;
+#if !MUSIC_ONLY
+    if (musicKeyHints) {
+        static constexpr struct { const char* key; int x; } HintKeys[] = {
+            {"W", 55}, {"C", 84}, {"F", 112}, {"L", 140}, {"Q", 170}, {"S", 199},
+        };
+        for (const auto& hint : HintKeys) {
+            drawText(hint.key, hint.x, 26, 10, 1, theme.accent);
+        }
+    } else
+#endif
+    {
+        constexpr int Heights[] = {4, 9, 12, 9, 4};
+        for (int i = 0; i < 5; ++i) {
+            const int height = Heights[i];
+            display.fillRect(TopBadges[0].x + 7 + i * 3, 28 - height / 2, 1, height, waveInk);
+        }
+        const int download = TopBadges[1].x + 12;
+        const int search = TopBadges[2].x + 11;
+        const int likes = TopBadges[3].x + 12;
+        display.drawFastVLine(download, 22, 7, downloadInk);
+        display.drawLine(download - 4, 26, download, 30, downloadInk);
+        display.drawLine(download + 4, 26, download, 30, downloadInk);
+        display.drawFastHLine(download - 5, 33, 11, downloadInk);
+        display.drawFastVLine(download - 5, 31, 3, downloadInk);
+        display.drawFastVLine(download + 5, 31, 3, downloadInk);
+        display.drawCircle(search, 26, 4, searchInk);
+        display.drawLine(search + 3, 29, search + 7, 33, searchInk);
+        display.fillCircle(likes - 3, 25, 3, likesInk);
+        display.fillCircle(likes + 3, 25, 3, likesInk);
+        display.fillTriangle(likes - 6, 26, likes + 6, 26, likes, 32, likesInk);
+        display.setFont(&fonts::TomThumb);
+        display.setTextSize(1);
+        display.setTextColor(theme.accent);
+#if MUSIC_ONLY
+        const char shortcuts[] = {MusicWaveKey, MusicOfflineKey, MusicSearchKey, MusicLikesKey, MusicQualityKey};
+        for (size_t i = 0; i < sizeof(shortcuts); ++i) {
+            const char label[] = {shortcuts[i], '\0'};
+            display.drawString(label, TopBadges[i].x + 1, 23);
+        }
+        display.drawString(String(MusicBitrates[musicQuality]), TopBadges[4].x + 7, 26);
+        display.setFont(&fonts::Font0);
+#else
+        const String qualityLabel = String(MusicBitrates[musicQuality]) + "k";
+        display.drawString(qualityLabel, 164, 23);
+        display.setFont(&fonts::Font0);
+        for (int i = 0; i < 3; ++i) {
+            const int cx = 166 + i * 6;
+            if (i == musicQuality) {
+                display.fillCircle(cx, 32, 1, theme.accent);
+            } else {
+                display.drawCircle(cx, 32, 1, theme.text);
+            }
+        }
+        const uint32_t settingsInk = musicView == MusicView::CacheSettings ? selectedInk : theme.accent;
+        for (int i = 0; i < 3; ++i) {
+            display.drawFastHLine(193, 23 + i * 4, 17, settingsInk);
+        }
+        display.drawFastVLine(200, 21, 4, settingsInk);
+        display.drawFastVLine(206, 25, 4, settingsInk);
+        display.drawFastVLine(196, 29, 4, settingsInk);
+#endif
+    }
+#if MUSIC_ONLY
+    drawText("i?", TopBadges[5].x + 6, 25, 16, 1, musicKeyHints ? selectedInk : theme.accent);
+#else
+    if (musicKeyHints) {
+        drawText("I", 224, 26, 10, 1, theme.accent);
+    } else {
+        drawText("i?", 220, 25, 16, 1, theme.accent);
+    }
+#endif
+}
+
+#if MUSIC_ONLY
+void drawMusicTabHint(int x) {
+    auto& display = *drawTarget;
+    const auto& theme = themeColors();
+    display.fillRoundRect(x, 37, 32, 12, 3, theme.background);
+    display.setFont(&fonts::TomThumb);
+    drawText("Tab", x + 3, 39, 17, 1, theme.accent);
+    display.setFont(&fonts::Font0);
+    const int icon = x + 24;
+    if (musicArtistsTab) {
+        display.fillEllipse(icon - 1, 45, 3, 2, theme.accent);
+        display.drawFastVLine(icon + 1, 39, 6, theme.accent);
+        display.drawLine(icon + 1, 39, icon + 4, 41, theme.accent);
+    } else {
+        display.fillCircle(icon, 40, 2, theme.accent);
+        display.fillRoundRect(icon - 4, 43, 9, 4, 2, theme.accent);
+    }
+}
+#endif
+
 void showMusic() {
     if (page != Page::Music) {
         return;
@@ -2779,71 +2995,15 @@ void showMusic() {
     const char* visibleError = listView ? browseError : musicError;
     pageFrame(nullptr);
     display.startWrite();
-    display.drawBitmap(8, 19, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
-    static constexpr struct { int x; int w; } TopBadges[] = {
-        {44, 26}, {74, 24}, {102, 24}, {130, 24}, {158, 28}, {190, 22}, {216, 20}};
-    for (const auto& badge : TopBadges) {
-        display.fillRoundRect(badge.x, 21, badge.w, 15, 3, theme.background);
+#if MUSIC_ONLY
+    if (musicView != MusicView::CacheSettings) {
+        drawMusicToolbar();
     }
-    const uint32_t selectedInk = uiColor(QrWhiteIndex, 0xFFFFFF);
-    const uint32_t waveInk = waveMode && musicView == MusicView::Player ? selectedInk : theme.accent;
-    const uint32_t downloadInk = musicView == MusicView::OfflineList ? selectedInk : theme.accent;
-    const uint32_t searchInk = musicView == MusicView::SearchResults || musicView == MusicView::SearchInput
-        ? selectedInk : theme.accent;
-    const uint32_t likesInk = musicView == MusicView::Library ? selectedInk : theme.accent;
-    const uint32_t settingsInk = musicView == MusicView::CacheSettings ? selectedInk : theme.accent;
-    if (musicKeyHints) {
-        static constexpr struct { const char* key; int x; } HintKeys[] = {
-            {"W", 55}, {"C", 84}, {"F", 112}, {"L", 140}, {"Q", 170}, {"S", 199}};
-        for (const auto& hint : HintKeys) {
-            drawText(hint.key, hint.x, 26, 10, 1, theme.accent);
-        }
-    } else {
-        constexpr int Heights[] = {4, 9, 12, 9, 4};
-        for (int i = 0; i < 5; ++i) {
-            const int height = Heights[i];
-            display.fillRect(51 + i * 3, 28 - height / 2, 1, height, waveInk);
-        }
-        display.drawFastVLine(86, 22, 7, downloadInk);
-        display.drawLine(82, 26, 86, 30, downloadInk);
-        display.drawLine(90, 26, 86, 30, downloadInk);
-        display.drawFastHLine(81, 33, 11, downloadInk);
-        display.drawFastVLine(81, 31, 3, downloadInk);
-        display.drawFastVLine(91, 31, 3, downloadInk);
-        display.drawCircle(113, 26, 4, searchInk);
-        display.drawLine(116, 29, 120, 33, searchInk);
-        display.fillCircle(139, 25, 3, likesInk);
-        display.fillCircle(145, 25, 3, likesInk);
-        display.fillTriangle(136, 26, 148, 26, 142, 32, likesInk);
-        static const char* qualityLabels[] = {"128", "192", "320"};
-        const String qualityLabel = String(qualityLabels[musicQuality]) + "k";
-        display.setFont(&fonts::TomThumb);
-        display.setTextSize(1);
-        display.setTextColor(theme.accent);
-        display.drawString(qualityLabel, 164, 23);
-        display.setFont(&fonts::Font0);
-        for (int i = 0; i < 3; ++i) {
-            const int cx = 166 + i * 6;
-            if (i == musicQuality) {
-                display.fillCircle(cx, 32, 1, theme.accent);
-            } else {
-                display.drawCircle(cx, 32, 1, theme.text);
-            }
-        }
-        for (int i = 0; i < 3; ++i) {
-            display.drawFastHLine(193, 23 + i * 4, 17, settingsInk);
-        }
-        display.drawFastVLine(200, 21, 4, settingsInk);
-        display.drawFastVLine(206, 25, 4, settingsInk);
-        display.drawFastVLine(196, 29, 4, settingsInk);
-    }
-    if (musicKeyHints) {
-        drawText("I", 224, 26, 10, 1, theme.accent);
-    } else {
-        drawText("i?", 220, 25, 16, 1, theme.accent);
-    }
+#else
+    drawMusicToolbar();
+#endif
     if (musicView == MusicView::TokenInput) {
-        drawText("Токен Яндекс Музыки", 14, 49, width - 28, 1, theme.text);
+        drawText(musicText("Yandex Music token", "Токен Яндекс Музыки"), 14, 49, width - 28, 1, theme.text);
         display.fillRoundRect(11, 64, width - 22, 27, 5, theme.background);
         String masked;
         for (size_t i = 0; i < std::min<size_t>(yandexTokenInput.length(), 28); ++i) {
@@ -2851,49 +3011,79 @@ void showMusic() {
         }
         masked += '|';
         drawText(masked.c_str(), 17, 73, width - 34, 1, theme.heading);
-        drawText(*musicError ? musicError : "Enter — сохранить, Tab — выйти", 14, 113, width - 28, 1, theme.accent);
+        drawText(*musicError ? musicError : musicText("Enter: Save · Tab: Back", "Enter — сохранить, Tab — выйти"), 14, 113, width - 28, 1, theme.accent);
     } else if (musicView == MusicView::CacheSettings) {
         shownCacheUsedMB = musicCacheUsedMB();
         const String limit = musicCacheUnits ? String(musicCacheUnits / 2)
-            + (musicCacheUnits % 2 ? ",5 ГБ" : " ГБ") : String("Выкл.");
-        drawText("Настройки", 14, 49, width - 28, 1, theme.text);
-        for (int row = 0; row < 3; ++row) {
+            + (musicCacheUnits % 2 ? musicText(".5 GB", ",5 ГБ") : musicText(" GB", " ГБ"))
+            : String(musicText("Off", "Выкл."));
+#if MUSIC_ONLY
+        display.drawBitmap(13, 23, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
+        drawText(musicText("Yandex Music", "Яндекс Музыка"), 52, 27, width - 62, 1.65, theme.heading);
+        drawText(musicText("Version 0.1", "Версия 0.1"), 52, 43, width - 62, 1, theme.text);
+        drawText("Created by Octisfall", 52, 54, width - 62, 1, theme.text);
+#else
+        drawText(musicText("Settings", "Настройки"), 14, 49, width - 28, 1, theme.text);
+#endif
+        const auto drawValue = [&](const char* value, int y) {
+            display.setTextDatum(textdatum_t::top_right);
+            drawText(value, width - 16, y, width / 2 - 16, 1, theme.accent);
+            display.setTextDatum(textdatum_t::top_left);
+        };
+        for (int row = 0; row < MusicSettingsCount; ++row) {
+#if MUSIC_ONLY
+            const int y = 65 + row * 12;
+            constexpr int rowHeight = 12;
+#else
             const int y = 63 + row * 17;
+            constexpr int rowHeight = 15;
+#endif
             if (musicSettingsSelection == row) {
-                display.fillRoundRect(10, y - 3, width - 20, 15, 4, theme.background);
+                display.fillRoundRect(10, y - 3, width - 20, rowHeight, 4, theme.background);
                 display.fillRect(10, y, 2, 9, theme.accent);
             }
             if (row == 0) {
-                drawText("Размер кэша", 16, y, 92, 1, theme.heading);
+                drawText(musicText("Cache size", "Размер кэша"), 16, y, 92, 1, theme.heading);
                 const String choice = "< " + limit + " >";
-                drawText(choice.c_str(), width - 78, y, 65, 1, theme.accent);
+                drawValue(choice.c_str(), y);
             } else if (row == 1) {
-                drawText("Эквалайзер", 16, y, 92, 1, theme.heading);
+                drawText(musicText("Equalizer", "Эквалайзер"), 16, y, 92, 1, theme.heading);
                 bool flat = true;
                 for (int8_t gain : musicEq) {
                     flat = flat && gain == 0;
                 }
-                drawText(flat ? "Ровный" : "Свой", width - 66, y, 56, 1, theme.accent);
+                drawValue(flat ? musicText("Flat", "Ровный") : musicText("Custom", "Свой"), y);
+            } else if (row == 2) {
+                drawText(musicText("Yandex token", "Токен Яндекса"), 16, y, 100, 1, theme.heading);
+                drawValue(hasYandexToken() ? musicText("Set", "Есть") : musicText("Missing", "Нет"), y);
+#if MUSIC_ONLY
+            } else if (row == MusicWifiSetting) {
+                drawText("Wi-Fi", 16, y, 50, 1, theme.heading);
+                drawValue(currentWifi.isEmpty() ? musicText("Disconnected", "Нет сети") : currentWifi.c_str(), y);
             } else {
-                drawText("Токен Яндекса", 16, y, 100, 1, theme.heading);
-                drawText(hasYandexToken() ? "Есть" : "Нет",
-                         width - 52, y, 42, 1, theme.accent);
+                drawText(musicText("Language", "Язык"), 16, y, 90, 1, theme.heading);
+                drawValue(musicText("< English >", "< Русский >"), y);
+#endif
             }
         }
         if (cacheClearArmed) {
-            drawText("Ещё Enter — очистить кэш", 14, 113, width - 28, 1, theme.accent);
+#if MUSIC_ONLY
+            drawText(musicText("Enter again to clear cache", "Ещё Enter — очистить кэш"), 14, 123, width - 28, 1, theme.accent);
+#else
+            drawText(musicText("Enter again to clear cache", "Ещё Enter — очистить кэш"), 14, 113, width - 28, 1, theme.accent);
         } else if (musicSettingsSelection == 0) {
-            drawText("Стрелки — размер, Enter — очистить", 14, 113, width - 28, 1, theme.text);
+            drawText(musicText("Arrows: Size · Enter: Clear", "Стрелки — размер, Enter — очистить"), 14, 113, width - 28, 1, theme.text);
         } else if (musicSettingsSelection == 1) {
-            drawText("Enter — открыть эквалайзер", 14, 113, width - 28, 1, theme.accent);
+            drawText(musicText("Enter: Open equalizer", "Enter — открыть эквалайзер"), 14, 113, width - 28, 1, theme.accent);
         } else {
-            drawText("Enter — изменить токен", 14, 113, width - 28, 1, theme.accent);
+            drawText(musicText("Enter: Edit token", "Enter — изменить токен"), 14, 113, width - 28, 1, theme.accent);
+#endif
         }
     } else if (musicView == MusicView::Equalizer) {
-        drawText("Эквалайзер", 12, 47, width - 24, 1, theme.heading);
+        drawText(musicText("Equalizer", "Эквалайзер"), 12, 47, width - 24, 1, theme.heading);
         const String gain = musicEq[musicEqSelection] > 0
-            ? String("+") + musicEq[musicEqSelection] + " дБ"
-            : String(musicEq[musicEqSelection]) + " дБ";
+            ? String("+") + musicEq[musicEqSelection] + musicText(" dB", " дБ")
+            : String(musicEq[musicEqSelection]) + musicText(" dB", " дБ");
         drawText(gain.c_str(), width - 74, 47, 62, 1, theme.accent);
         constexpr int BarBase = 83;
         constexpr int BarMax = 18;
@@ -2912,9 +3102,9 @@ void showMusic() {
             drawText(labels[i], x - 1, 110, 30, 1,
                      i == musicEqSelection ? theme.accent : theme.text);
         }
-        drawText("Стрелки — полоса, ;/. — усиление, R — сброс", 12, 122, width - 24, 1, theme.text);
+        drawText(musicText("Arrows: Band · ;/.: Gain · R: Reset", "Стрелки — полоса, ;/. — усиление, R — сброс"), 12, 122, width - 24, 1, theme.text);
     } else if (musicView == MusicView::SearchInput) {
-        drawText("Найти трек или исполнителя", 51, 39, width - 63, 1, theme.text);
+        drawText(musicText("Find tracks or artists", "Найти трек или исполнителя"), 51, 39, width - 63, 1, theme.text);
         display.fillRoundRect(11, 52, width - 22, 27, 5, theme.background);
         display.setFont(&fonts::efontJA_12);
         const char* query = musicQuery.c_str();
@@ -2928,26 +3118,38 @@ void showMusic() {
         musicSearchCaretX = 18 + display.textWidth(query);
         display.setFont(&fonts::Font0);
         drawMusicSearchCaret();
-        drawText(russianMusicSearch ? "Tab: РУС" : "Tab: АНГ",
+        drawText(russianMusicSearch ? musicText("Tab: RU", "Tab: РУС") : musicText("Tab: EN", "Tab: АНГ"),
                  12, 114, width - 24, 1, theme.accent);
     } else if (musicView != MusicView::Player) {
         constexpr int VisibleRows = 6;
         const int first = std::max(0, musicSelection - VisibleRows + 1);
         const int count = static_cast<int>(musicList.items.size());
-        const char* listTitle = musicView == MusicView::OfflineList ? "Скачанное"
+        const char* listTitle = musicView == MusicView::OfflineList ? musicText("Downloads", "Скачанное")
             : musicView == MusicView::ArtistTracks ? musicArtistName.c_str()
-            : musicView == MusicView::Library ? (musicArtistsTab ? "Исполнители" : "Мне нравится")
-            : (musicArtistsTab ? "Исполнители" : "Результаты");
+            : musicView == MusicView::Library ? (musicArtistsTab ? musicText("Favorite artists", "Любимые исполнители") : musicText("Favorite tracks", "Любимые треки"))
+            : (musicArtistsTab ? musicText("Artists", "Исполнители") : musicText("Results", "Результаты"));
         int titleRight = width - 8;
         display.setFont(&fonts::Font0);
         display.setTextSize(1);
+#if MUSIC_ONLY
+        if (musicView == MusicView::Library || musicView == MusicView::SearchResults) {
+            drawMusicTabHint(width - 36);
+            titleRight = width - 41;
+        }
+        String favoritesTitle;
+        if (musicView == MusicView::Library && !musicArtistsTab && musicList.pageSize > 0) {
+            favoritesTitle = String(listTitle) + " (" + musicList.total + musicText(")", " шт.)");
+            listTitle = favoritesTitle.c_str();
+        }
+        drawText(listTitle, 43, 39, titleRight - 43, 1, theme.text);
+#else
         if (musicView == MusicView::Library || musicView == MusicView::SearchResults) {
             const int tabWidth = display.textWidth("Tab");
             titleRight -= tabWidth;
             drawText("Tab", titleRight, 39, tabWidth, 1, theme.accent);
             titleRight -= 8;
         }
-        if (musicView == MusicView::Library && musicList.total > 0) {
+        if (musicView == MusicView::Library && !musicArtistsTab && musicList.total > 0) {
             const String totalLabel = String(musicList.total);
             const int totalWidth = display.textWidth(totalLabel);
             titleRight -= totalWidth;
@@ -2955,6 +3157,7 @@ void showMusic() {
             titleRight -= 8;
         }
         drawText(listTitle, 51, 39, titleRight - 51, 1, theme.text);
+#endif
         for (int i = first; i < std::min(first + VisibleRows, count); ++i) {
             const int y = 52 + (i - first) * 13;
             const auto& item = musicList.items[i];
@@ -2967,8 +3170,12 @@ void showMusic() {
                 display.fillTriangle(13, y + 1, 13, y + 8, 18, y + 4, theme.accent);
             }
             String label = item.artist.isEmpty() ? item.title : item.title + " / " + item.artist;
-            if (!item.playable && item.title != "Трек недоступен") {
-                label = String("- ") + label;
+            if (!item.playable) {
+                if (item.title == "Трек недоступен") {
+                    label = musicText("Track unavailable", "Трек недоступен");
+                } else {
+                    label = String("- ") + label;
+                }
             }
             const bool cached = !musicList.artists && item.playable && cachedMusicBytes(item.id) > 0;
             if (cached) {
@@ -2986,23 +3193,42 @@ void showMusic() {
             drawMusicLoadingDots();
         } else {
             if (waveMode) {
-                drawText("Моя волна", 52, 39, width - 113, 1, theme.heading);
+                drawText(musicText("My Wave", "Моя волна"), 52, 39, width - 64, 1, theme.heading);
             } else if (offlineMode) {
-                drawText("Офлайн", 52, 39, width - 123, 1, theme.text);
+                drawText(musicText("Offline", "Офлайн"), 52, 39, width - 123, 1, theme.text);
+#if MUSIC_ONLY
+            } else if (musicQueue.empty()) {
+                drawText(musicText("Favorite tracks", "Любимые треки"), 52, 39, width - 64, 1, theme.text);
+#endif
             }
             const bool cached = cachedMusicBytes(currentTrack.id) > 0;
             shownCurrentTrackCached = cached;
-            const int titleEnd = drawMusicLabel(currentTrack.title, 55, width - 47, 1.8f,
+#if MUSIC_ONLY
+            const int titleX = MusicCoverX + MusicCoverSize + 6;
+            const int artistX = 11, artistY = 88;
+            if (!currentTrack.id.isEmpty()) {
+                display.fillRoundRect(MusicCoverX, MusicCoverY, MusicCoverSize, MusicCoverSize, 4, theme.background);
+                display.fillEllipse(27, 76, 4, 2, theme.text);
+                display.drawFastVLine(30, 63, 13, theme.text);
+                display.drawLine(30, 63, 35, 66, theme.text);
+            }
+            drawMusicTitle(currentTrack.title == "Трек без названия" ? String(musicText("Untitled track", "Трек без названия"))
+                                                                   : currentTrack.title,
+                           titleX, 55, width - titleX - 33, cached);
+#else
+            const int titleX = 14, artistX = 14, artistY = 85;
+            const int titleEnd = drawMusicLabel(currentTrack.title, titleX, 55, width - titleX - 33, 1.8f,
                                                 theme.heading, cached);
             if (cached) {
                 drawCachedIcon(titleEnd + 4, 61, theme.accent);
             }
+#endif
             if (!pendingReactionRead && !pendingReactionTrack.isEmpty() && pendingReactionTrack == currentTrack.id) {
-                drawText("Сохраняю реакцию…", 14, 86, width - 47, 1, theme.accent);
+                drawText(musicText("Saving reaction…", "Сохраняю реакцию…"), artistX, artistY + 1, width - artistX - 33, 1, theme.accent);
             } else if (*musicNotice) {
-                drawText(musicNotice, 14, 86, width - 47, 1, theme.accent);
+                drawText(musicNotice, artistX, artistY + 1, width - artistX - 33, 1, theme.accent);
             } else {
-                drawMusicLabel(currentTrack.artist, 85, width - 47, 1.2f, theme.text);
+                drawMusicLabel(currentTrack.artist, artistX, artistY, width - artistX - 33, 1.2f, theme.text);
             }
         }
         drawMusicPlayerBar();
@@ -3014,6 +3240,14 @@ void showMusic() {
         display.fillRect(8, 119, 2, 9, theme.signal);
         drawText(visibleError, 13, 120, width - 24, 1, theme.heading);
     }
+#if MUSIC_ONLY
+    if (musicKeyHints && (musicView == MusicView::Player || listView)) {
+        display.fillRoundRect(9, 47, width - 18, 49, 5, theme.background);
+        drawText(musicText("1  My Wave     2  Downloads", "1  Моя волна     2  Скачано"), 15, 54, width - 30, 1, theme.heading);
+        drawText(musicText("3  Search       4  Favorites", "3  Поиск         4  Лайки"), 15, 68, width - 30, 1, theme.heading);
+        drawText(musicText("5  Quality      Esc  Settings", "5  Качество      Esc  Настройки"), 15, 82, width - 30, 1, theme.heading);
+    }
+#endif
     display.endWrite();
 }
 
@@ -3024,7 +3258,7 @@ bool canUseMusic() {
         return false;
     }
     if (currentWifi.isEmpty()) {
-        musicError = "Подключись к Wi-Fi";
+        musicError = musicText("Connect to Wi-Fi", "Подключись к Wi-Fi");
         return false;
     }
     return true;
@@ -3043,9 +3277,9 @@ void startMusic(int index, uint32_t resumeMs = 0, const String& selectedId = Str
     }
     if (offlineMode || canUseMusic()) {
         if (silentMode || volumeLevel == 0) {
-            musicNotice = silentMode ? "Включён тихий режим" : "Громкость на нуле";
+            musicNotice = silentMode ? musicText("Silent mode is on", "Включён тихий режим") : musicText("Volume is zero", "Громкость на нуле");
         } else if (audioBusy()) {
-            musicNotice = "Звук занят";
+            musicNotice = musicText("Audio is busy", "Звук занят");
         } else {
             stopMic();
             applyVolume();
@@ -3083,7 +3317,7 @@ void switchMusicTrack(int next, uint32_t resume = 0, const String& id = String()
         queuedWave = wave;
         queuedWavePlayedMs = playedMs;
         cancelReplyAudio();
-        musicNotice = "Переключаю…";
+        musicNotice = musicText("Switching…", "Переключаю…");
         showMusic();
     } else {
         startMusic(next, resume, id, false, wave, playedMs);
@@ -3091,12 +3325,14 @@ void switchMusicTrack(int next, uint32_t resume = 0, const String& id = String()
 }
 
 void toggleMyWave() {
+#if !MUSIC_ONLY
     if (waveMode && musicView != MusicView::Player) {
         clearMusicBrowse();
         musicView = MusicView::Player;
         showMusic();
         return;
     }
+#endif
     if (!waveMode && !canUseMusic()) {
         showMusic();
         return;
@@ -3123,7 +3359,11 @@ void toggleMyWave() {
         }
         musicRequested = false;
         queuedTrack = -1;
+#if MUSIC_ONLY
+        openFavoriteTracks();
+#else
         showMusic();
+#endif
     }
 }
 
@@ -3220,12 +3460,15 @@ void changeMusicQuality() {
             queuedWavePlayedMs = 0;
         }
         cancelReplyAudio();
-        musicNotice = "Меняю качество…";
+        musicNotice = musicText("Changing quality…", "Меняю качество…");
     }
     showMusic();
 }
 
 void clearMusicBrowse() {
+#if MUSIC_ONLY
+    favoritesWaitingForWifi = false;
+#endif
     if (musicBrowsing) {
         cancelMusicBrowse();
     }
@@ -3249,6 +3492,9 @@ void saveMusicSearchTab() {
 }
 
 void beginMusicBrowse(int offset, bool keepPage = false, bool selectLast = false) {
+#if MUSIC_ONLY
+    favoritesWaitingForWifi = false;
+#endif
     MusicBrowseMode mode = MusicBrowseMode::Likes;
     if (musicView == MusicView::OfflineList) {
         mode = MusicBrowseMode::Offline;
@@ -3267,7 +3513,7 @@ void beginMusicBrowse(int offset, bool keepPage = false, bool selectLast = false
             tab = {};
             musicSelection = 0;
             if (musicList.items.empty()) {
-                browseNotice = musicArtistsTab ? "Исполнители не найдены" : "Треки не найдены";
+                browseNotice = musicArtistsTab ? musicText("No artists found", "Исполнители не найдены") : musicText("No tracks found", "Треки не найдены");
             }
             showMusic();
             return;
@@ -3286,7 +3532,15 @@ void beginMusicBrowse(int offset, bool keepPage = false, bool selectLast = false
         musicError = "";
     } else if (mode != MusicBrowseMode::Offline && WiFi.status() != WL_CONNECTED) {
         clearMusicBrowse();
-        browseError = "Подключись к Wi-Fi";
+#if MUSIC_ONLY
+        if (mode == MusicBrowseMode::Likes || mode == MusicBrowseMode::LikesArtists) {
+            favoritesWaitingForWifi = true;
+            browseNotice = musicText("Waiting for Wi-Fi…", "Жду Wi-Fi…");
+        } else
+#endif
+        {
+            browseError = musicText("Connect to Wi-Fi", "Подключись к Wi-Fi");
+        }
     } else {
         String browseQuery;
         if (mode == MusicBrowseMode::Search || mode == MusicBrowseMode::SearchArtists) {
@@ -3298,13 +3552,22 @@ void beginMusicBrowse(int offset, bool keepPage = false, bool selectLast = false
         musicBrowsing = true;
         musicBrowseStarted = millis();
         selectLastOnBrowse = selectLast;
-        browseNotice = "Загружаю…";
+        browseNotice = musicText("Loading…", "Загружаю…");
         browseBufferingShown = false;
         browseError = "";
         diagLogf("BROWSE start mode=%d offset=%d heap=%u", int(mode), offset, ESP.getFreeHeap());
     }
     showMusic();
 }
+
+#if MUSIC_ONLY
+void openFavoriteTracks() {
+    page = Page::Music;
+    musicArtistsTab = false;
+    musicView = MusicView::Library;
+    beginMusicBrowse(0);
+}
+#endif
 
 bool pagingMusicList() {
     return (musicView == MusicView::Library || musicView == MusicView::OfflineList
@@ -3355,7 +3618,11 @@ void enterMusicPlayer() {
         return;
     }
     if (lastMusicId.isEmpty()) {
-        musicNotice = "L: Мне нравится";
+#if MUSIC_ONLY
+        musicNotice = musicText("4: Favorite tracks", "4: Любимые треки");
+#else
+        musicNotice = musicText("L: Favorites", "L: Мне нравится");
+#endif
         openMusicPlayer();
         return;
     }
@@ -3367,7 +3634,7 @@ void enterMusicPlayer() {
     }
     if (audioBusy() || (!offlineMode && currentWifi.isEmpty())) {
         musicReopenPending = true;
-        musicNotice = audioBusy() ? "Загружаю…" : "Жду Wi-Fi…";
+        musicNotice = audioBusy() ? musicText("Loading…", "Загружаю…") : musicText("Waiting for Wi-Fi…", "Жду Wi-Fi…");
         showMusic();
         return;
     }
@@ -3402,21 +3669,27 @@ void playMusicSelection() {
         return;
     }
     if (!item.playable) {
-        browseError = "Трек недоступен";
+        browseError = musicText("Track unavailable", "Трек недоступен");
         showMusic();
         return;
     }
     const bool queueList = musicView == MusicView::SearchResults || musicView == MusicView::ArtistTracks;
-    const int index = queueList ? musicSelection : item.index;
+    int index = item.index;
     waveMode = false;
     waveNeedsStart = false;
     trackRemovedFromLikes = false;
     offlineMode = musicView == MusicView::OfflineList;
     const String id = offlineMode ? item.id : String();
+    musicQueue.clear();
     if (queueList) {
-        musicQueue = musicList.items;
-    } else {
-        musicQueue.clear();
+        for (const auto& track : musicList.items) {
+            if (track.playable) {
+                if (&track == &item) {
+                    index = static_cast<int>(musicQueue.size());
+                }
+                musicQueue.push_back(track);
+            }
+        }
     }
     clearMusicBrowse();
     // Stay in the list so the playing track is marked with a triangle; Escape returns to the player.
@@ -3449,29 +3722,29 @@ void resumeMusic() {
 
 const char* musicErrorNotice() {
     switch (musicFault()) {
-    case MusicFault::Connection: return "Ошибка соединения";
-    case MusicFault::Interrupted: return "Поток прерван";
-    case MusicFault::Timeout: return "Нет ответа, время вышло";
-    case MusicFault::InvalidAudio: return "Ошибка аудиоданных";
-    case MusicFault::Output: return "Аудиовыход недоступен";
-    case MusicFault::Cache: return "Трек не читается с microSD";
-    case MusicFault::Provider: return "Яндекс Музыка не ответила";
-    case MusicFault::Decoder: return "Ошибка чтения MP3";
-    case MusicFault::Memory: return "Мало памяти для музыки";
+    case MusicFault::Connection: return musicText("Connection error", "Ошибка соединения");
+    case MusicFault::Interrupted: return musicText("Stream interrupted", "Поток прерван");
+    case MusicFault::Timeout: return musicText("Request timed out", "Нет ответа, время вышло");
+    case MusicFault::InvalidAudio: return musicText("Invalid audio data", "Ошибка аудиоданных");
+    case MusicFault::Output: return musicText("Audio output unavailable", "Аудиовыход недоступен");
+    case MusicFault::Cache: return musicText("Cannot read track from microSD", "Трек не читается с microSD");
+    case MusicFault::Provider: return musicText("Yandex Music did not respond", "Яндекс Музыка не ответила");
+    case MusicFault::Decoder: return musicText("Cannot decode MP3", "Ошибка чтения MP3");
+    case MusicFault::Memory: return musicText("Not enough memory for audio", "Мало памяти для музыки");
     case MusicFault::None: break;
     }
     switch (likedTrackStatus()) {
-    case 401: return "A — заменить токен Яндекса";
-    case 403: return "A — заменить токен Яндекса";
-    case 404: return "Трек недоступен";
-    case 409: return "Трек недоступен";
-    case 422: return "Нет понравившихся треков";
-    case 429: return "Лимит Яндекса · попробуй позже";
-    case 503: return "Сервис музыки недоступен";
-    case 502: return "Яндекс Музыка не ответила";
-    case 507: return "Проверь microSD и кэш";
-    case 410: return "Ссылка отклонена · нажми Enter";
-    default: return "Не удалось загрузить музыку";
+    case 401: return musicText("A: Replace Yandex token", "A — заменить токен Яндекса");
+    case 403: return musicText("A: Replace Yandex token", "A — заменить токен Яндекса");
+    case 404: return musicText("Track unavailable", "Трек недоступен");
+    case 409: return musicText("Track unavailable", "Трек недоступен");
+    case 422: return musicText("No favorite tracks yet", "Нет понравившихся треков");
+    case 429: return musicText("Rate limit · Try again later", "Лимит Яндекса · попробуй позже");
+    case 503: return musicText("Music service unavailable", "Сервис музыки недоступен");
+    case 502: return musicText("Yandex Music did not respond", "Яндекс Музыка не ответила");
+    case 507: return musicText("Check microSD and cache", "Проверь microSD и кэш");
+    case 410: return musicText("Link rejected · Press Enter", "Ссылка отклонена · нажми Enter");
+    default: return musicText("Could not load music", "Не удалось загрузить музыку");
     }
 }
 
@@ -3493,7 +3766,7 @@ void updateMusicReaction() {
             return;
         }
         musicError = result.status == 401 || result.status == 403
-            ? "A — проверить токен Яндекса" : "Реакция не сохранена";
+            ? musicText("A: Check Yandex token", "A — проверить токен Яндекса") : musicText("Reaction could not be saved", "Реакция не сохранена");
     } else {
         currentTrack.reaction = result.reaction;
         if (!readOnly) {
@@ -3518,9 +3791,9 @@ void toggleMusicReaction(bool dislike) {
     const TrackReaction reaction = dislike ? TrackReaction::Dislike : TrackReaction::Like;
     const bool remove = currentTrack.reaction == reaction;
     if (!hasYandexToken()) {
-        musicError = "A — указать токен Яндекса";
+        musicError = musicText("A: Enter Yandex token", "A — указать токен Яндекса");
     } else if (WiFi.status() != WL_CONNECTED) {
-        musicError = "Подключись к Wi-Fi";
+        musicError = musicText("Connect to Wi-Fi", "Подключись к Wi-Fi");
     } else if (requestMusicReaction(currentTrack.id, reaction, remove)) {
         pendingReactionTrack = currentTrack.id;
         musicError = "";
@@ -3556,10 +3829,27 @@ void updateMusic() {
         if (!browseBufferingShown) {
             musicBrowseStarted = millis();
         }
-        browseNotice = browseBufferingShown ? "Буферизация…" : "Загружаю…";
+        browseNotice = browseBufferingShown ? musicText("Buffering…", "Буферизация…") : musicText("Loading…", "Загружаю…");
         showMusic();
     }
     const auto state = replyAudioState();
+#if MUSIC_ONLY
+    if (state == ReplyAudioState::Playing && shownMusicState == state && !currentTrack.id.isEmpty()) {
+        const bool online = WiFi.status() == WL_CONNECTED;
+        if (musicCoverId != currentTrack.id || (!musicCoverReady && online && !musicCoverRequestedOnline)) {
+            musicCoverId = currentTrack.id;
+            musicCoverReady = false;
+            musicCoverRequestedOnline = online;
+            requestMusicCover(musicCoverId, currentTrack.coverUri);
+        }
+        if (takeMusicCover(currentTrack.id)) {
+            musicCoverReady = true;
+            if (page == Page::Music && musicView == MusicView::Player && !musicKeyHints) {
+                invalidate(MusicCoverX, MusicCoverY, MusicCoverSize, MusicCoverSize);
+            }
+        }
+    }
+#endif
     int browseStatus;
     MusicList newPage;
     if (musicBrowsing && takeMusicBrowse(musicBrowseRequest, newPage, browseStatus)) {
@@ -3574,16 +3864,16 @@ void updateMusic() {
             musicSelection = selectLastOnBrowse && !musicList.items.empty() ? int(musicList.items.size()) - 1 : 0;
         }
         if (browseStatus == 200 && musicList.items.empty()) {
-            browseNotice = musicView == MusicView::OfflineList ? "Нет скачанных треков"
-                : musicList.artists ? "Исполнители не найдены"
-                : ((musicView == MusicView::SearchResults || musicView == MusicView::ArtistTracks) ? "Треки не найдены"
-                : (musicList.total == 0 ? "Нет понравившихся треков" : "На странице нет треков"));
+            browseNotice = musicView == MusicView::OfflineList ? musicText("No downloads", "Нет скачанных треков")
+                : musicList.artists ? musicText("No artists found", "Исполнители не найдены")
+                : ((musicView == MusicView::SearchResults || musicView == MusicView::ArtistTracks) ? musicText("No tracks found", "Треки не найдены")
+                : (musicList.total == 0 ? musicText("No favorite tracks yet", "Нет понравившихся треков") : musicText("No tracks on this page", "На странице нет треков")));
         } else if (browseStatus != 200) {
             switch (browseStatus) {
-            case 401: case 403: browseError = "A — заменить токен Яндекса"; break;
-            case 507: browseError = "Не удалось прочитать microSD"; break;
-            case 503: browseError = "Сервис музыки недоступен"; break;
-            default: browseError = "Список не загрузился · повтори"; break;
+            case 401: case 403: browseError = musicText("A: Replace Yandex token", "A — заменить токен Яндекса"); break;
+            case 507: browseError = musicText("Could not read microSD", "Не удалось прочитать microSD"); break;
+            case 503: browseError = musicText("Music service unavailable", "Сервис музыки недоступен"); break;
+            default: browseError = musicText("Could not load list · Try again", "Список не загрузился · повтори"); break;
             }
         }
         showMusic();
@@ -3596,7 +3886,7 @@ void updateMusic() {
         musicBrowseStarted = 0;
         browseNotice = "";
         browseBufferingShown = false;
-        browseError = "Список не загрузился · повтори";
+        browseError = musicText("Could not load list · Try again", "Список не загрузился · повтори");
         showMusic();
     }
     if (!musicRequested) {
@@ -3619,10 +3909,10 @@ void updateMusic() {
             && millis() - lastMusicTick >= 500) {
             lastMusicTick = millis();
             const bool waiting = musicReconnecting();
-            const bool noticeChanged = waiting != (musicNotice == ReconnectingNotice);
+            const bool noticeChanged = waiting != (musicNotice == reconnectingNotice());
             const bool cached = cachedMusicBytes(currentTrack.id) > 0;
             if (noticeChanged) {
-                musicNotice = waiting ? ReconnectingNotice : "";
+                musicNotice = waiting ? reconnectingNotice() : "";
             }
             if (noticeChanged || cached != shownCurrentTrackCached) {
                 showMusic();
@@ -3686,7 +3976,8 @@ void updateMusic() {
             return;
         }
         const int next = musicCursor + (trackRemovedFromLikes ? 0 : 1);
-        const bool hasNext = waveMode || offlineMode || (!musicQueue.empty() && next < musicTrackCount());
+        const bool hasNext = waveMode || offlineMode
+            || ((PlayThroughFavorites || !musicQueue.empty()) && next < musicTrackCount());
         if (state == ReplyAudioState::Finished && hasNext) {
             const uint32_t played = musicElapsedMs();
             startMusic(waveMode ? 0 : next, 0, String(), false, WaveAction::Finished, played);
@@ -3711,7 +4002,8 @@ void updateMusic() {
             }
             const int status = likedTrackStatus();
             const bool trackFault = fault == MusicFault::Decoder || status == 404 || status == 409 || status == 507;
-            if (trackFault && musicSkipped < MaxMusicSkips && (waveMode || offlineMode || !musicQueue.empty())) {
+            const bool canSkip = PlayThroughFavorites ? hasNext : (waveMode || offlineMode || !musicQueue.empty());
+            if (trackFault && musicSkipped < MaxMusicSkips && canSkip) {
                 ++musicSkipped;
                 startMusic(waveMode ? 0 : next, 0, String(), true, WaveAction::Skip, musicElapsedMs());
                 return;
@@ -3777,6 +4069,13 @@ void editMusicSearch() {
 void handleMusicKeys() {
     auto& keyboard = M5Cardputer.Keyboard;
     const auto& keys = keyboard.keysState();
+    const auto shortcutPressed = [&](char key) {
+#if MUSIC_ONLY
+        return std::find(keys.word.begin(), keys.word.end(), key) != keys.word.end();
+#else
+        return keyboard.isKeyPressed(key);
+#endif
+    };
     if (musicView == MusicView::TokenInput) {
         musicError = "";
         if (keys.enter) {
@@ -3786,7 +4085,7 @@ void handleMusicKeys() {
                 musicView = MusicView::CacheSettings;
                 musicSettingsSelection = 2;
             } else {
-                musicError = "Проверь токен";
+                musicError = musicText("Check your token", "Проверь токен");
             }
         } else if (keys.tab) {
             if (clearYandexToken()) {
@@ -3809,9 +4108,9 @@ void handleMusicKeys() {
                 clearMusicBrowse();
                 yandexTokenInput = "";
                 musicView = MusicView::Player;
-                musicNotice = "Токен удалён";
+                musicNotice = musicText("Token removed", "Токен удалён");
             } else {
-                musicError = "Не удалось удалить токен";
+                musicError = musicText("Could not remove token", "Не удалось удалить токен");
             }
         } else if (keys.del && !yandexTokenInput.isEmpty()) {
             yandexTokenInput.remove(yandexTokenInput.length() - 1);
@@ -3830,19 +4129,23 @@ void handleMusicKeys() {
         return;
     }
     if (keyboard.isKeyPressed('h')) {
+#if !MUSIC_ONLY
         if (musicRequested) {
             cancelReplyAudio();
         }
         musicRequested = false;
+#endif
         clearMusicBrowse();
         clearMusicSearchTabs();
+#if !MUSIC_ONLY
         yandexReleasePlaybackCaches();
         tlsPoolRelease();
+#endif
         showScreen(0);
         return;
     }
     static bool hintKeyWasDown = false;
-    const bool hintDown = keyboard.isKeyPressed('i');
+    const bool hintDown = shortcutPressed('i');
     const bool hintPressed = hintDown && !hintKeyWasDown;
     hintKeyWasDown = hintDown;
     if (hintPressed) {
@@ -3851,7 +4154,11 @@ void handleMusicKeys() {
         return;
     }
     if (musicKeyHints && std::any_of(keys.word.begin(), keys.word.end(), [](char key) {
+#if MUSIC_ONLY
+            return key && std::strchr("12345rdRD,/.;", key);
+#else
             return key && std::strchr("wcflqsrdWCFLQSRD,/.;", key);
+#endif
         })) {
         musicKeyHints = false;
         showMusic();
@@ -3894,12 +4201,23 @@ void handleMusicKeys() {
             cacheClearArmed = false;
             musicSettingsSelection = keyboard.isKeyPressed(';')
                 ? std::max(0, musicSettingsSelection - 1)
-                : std::min(2, musicSettingsSelection + 1);
+                : std::min(MusicSettingsCount - 1, musicSettingsSelection + 1);
             showMusic();
             return;
         }
         const bool left = keyboard.isKeyPressed(',');
         const bool right = keyboard.isKeyPressed('/');
+#if MUSIC_ONLY
+        if (musicSettingsSelection == MusicLanguageSetting && (left || right || keyboard.keysState().enter)) {
+            musicRussian = left ? false : right ? true : !musicRussian;
+            russianMusicSearch = musicRussian;
+            preferences.putBool("musicRussian", musicRussian);
+            musicNotice = musicReconnecting() ? reconnectingNotice() : "";
+            musicError = browseError = browseNotice = "";
+            showMusic();
+            return;
+        }
+#endif
         if ((left || right) && musicSettingsSelection == 0) {
             cacheClearArmed = false;
             const auto first = std::begin(CacheChoices);
@@ -3912,6 +4230,12 @@ void handleMusicKeys() {
             setMusicCacheSize(musicCacheUnits);
             showMusic();
         } else if (keyboard.keysState().enter) {
+#if MUSIC_ONLY
+            if (musicSettingsSelection == MusicWifiSetting) {
+                openWifi();
+                return;
+            }
+#endif
             if (musicSettingsSelection == 2) {
                 yandexTokenInput = "";
                 musicView = MusicView::TokenInput;
@@ -3935,17 +4259,19 @@ void handleMusicKeys() {
         }
         return;
     }
-    if (keyboard.isKeyPressed('w') && !waveKeyWasDown) {
+    if (shortcutPressed(MusicWaveKey) && !waveKeyWasDown) {
         toggleMyWave();
         return;
     }
+#if !MUSIC_ONLY
     if (keyboard.isKeyPressed('s')) {
         cacheBackView = musicView;
         musicView = MusicView::CacheSettings;
         showMusic();
         return;
     }
-    if (keyboard.isKeyPressed('c')) {
+#endif
+    if (shortcutPressed(MusicOfflineKey)) {
         if (musicView == MusicView::OfflineList) {
             leaveOfflineMusic();
         } else {
@@ -3953,17 +4279,21 @@ void handleMusicKeys() {
         }
         return;
     }
-    if (keyboard.isKeyPressed('f')) {
+    if (shortcutPressed(MusicSearchKey)) {
         clearMusicBrowse();
         musicSearchBlinkAt = millis();
         musicSearchCaretVisible = true;
         musicView = MusicView::SearchInput;
         showMusic();
-    } else if (keyboard.isKeyPressed('l')) {
+    } else if (shortcutPressed(MusicLikesKey)) {
+#if MUSIC_ONLY
+        openFavoriteTracks();
+#else
         musicArtistsTab = false;
         musicView = MusicView::Library;
         beginMusicBrowse(0);
-    } else if (keyboard.isKeyPressed('q')) {
+#endif
+    } else if (shortcutPressed(MusicQualityKey)) {
         changeMusicQuality();
     } else if (keys.tab && (musicView == MusicView::Library || musicView == MusicView::SearchResults)) {
         if (musicView == MusicView::SearchResults) {
@@ -4322,6 +4652,13 @@ void goBack() {
         showWifi();
         break;
     case Page::Wifi:
+#if MUSIC_ONLY
+        if (wifiBackPage == Page::Music) {
+            page = Page::Music;
+            showMusic();
+            break;
+        }
+#endif
         showScreen(wifiBackPage == Page::Settings ? 3 : 0);
         break;
     case Page::Themes:
@@ -4388,7 +4725,7 @@ void handleWifiKeys() {
         beginPassword(wifiListName(wifiSelection));
         return;
     } else if (count && listSavedWifi && pressed('f')) {
-        wifiMessage = forgetKnownNetwork(wifiListName(wifiSelection)) ? "Сеть удалена" : "Не удалось удалить сеть";
+        wifiMessage = forgetKnownNetwork(wifiListName(wifiSelection)) ? musicText("Network removed", "Сеть удалена") : musicText("Could not remove network", "Не удалось удалить сеть");
         savedWifiCount = savedWifiNames(savedWifi);
     } else if (count && keyboard.keysState().enter) {
         const String name = wifiListName(wifiSelection);
@@ -4410,13 +4747,12 @@ void handleWifiKeys() {
     showWifi();
 }
 
-void handleUiKeys(bool backButton) {
+void handleUiKeys(bool backButton, bool escapeKey) {
     auto& keyboard = M5Cardputer.Keyboard;
     const bool editing = page == Page::NetworkName || page == Page::Password || page == Page::TextInput
         || (page == Page::Music && (musicView == MusicView::SearchInput || musicView == MusicView::TokenInput));
     const auto& keys = keyboard.keysState();
-    const bool backtick = keyboard.isKeyPressed('`');
-    if (backButton || backtick || (!editing && keys.del)) {
+    if (backButton || escapeKey || (!editing && keys.del)) {
         if (page == Page::Voice) {
             exitVoiceMode();
         } else if (page == Page::Music) {
@@ -4431,6 +4767,20 @@ void handleUiKeys(bool backButton) {
                 showMusic();
                 return;
             }
+#if MUSIC_ONLY
+            if (escapeKey || (backButton && musicView == MusicView::Player) || musicView == MusicView::TokenInput) {
+                musicKeyHints = false;
+                if (musicView == MusicView::TokenInput) {
+                    yandexTokenInput = "";
+                    musicSettingsSelection = 2;
+                } else {
+                    cacheBackView = musicView;
+                }
+                musicView = MusicView::CacheSettings;
+                showMusic();
+                return;
+            }
+#endif
             if (musicView == MusicView::ArtistTracks) {
                 musicView = musicArtistBackView;
                 musicArtistsTab = true;
@@ -4445,6 +4795,7 @@ void handleUiKeys(bool backButton) {
                 showMusic();
                 return;
             }
+#if !MUSIC_ONLY
             if (musicRequested) {
                 if (currentTrack.id == lastMusicId && replyAudioState() == ReplyAudioState::Playing) {
                     musicResumeMs = musicElapsedMs();
@@ -4464,11 +4815,8 @@ void handleUiKeys(bool backButton) {
             yandexReleasePlaybackCaches();
             tlsPoolRelease();
             showScreen(0);
-#if MUSIC_ONLY
-        } else if (page == Page::MusicHome) {
-            enterMusicPlayer();
 #endif
-        } else if (page == Page::Home && (backButton || backtick)) {
+        } else if (page == Page::Home && (backButton || escapeKey)) {
             page = Page::Shade;
             showShade();
         } else {
@@ -4518,15 +4866,6 @@ void handleUiKeys(bool backButton) {
     case Page::Music:
         handleMusicKeys();
         break;
-#if MUSIC_ONLY
-    case Page::MusicHome:
-        if (keys.enter) {
-            exitToLauncher();
-        } else if (keyboard.isKeyPressed('w')) {
-            openWifi();
-        }
-        break;
-#endif
     case Page::WirelessDisk:
         if (keyboard.isKeyPressed('u')) {
             goBack();
@@ -4711,7 +5050,7 @@ void updateWifiDisplay() {
     bool attemptFinished = false;
     if (!pendingWifi.isEmpty() && (currentWifi == pendingWifi || millis() - wifiAttemptedAt > 22000)) {
         const bool ok = currentWifi == pendingWifi;
-        wifiMessage = ok ? "Подключено" : "Ошибка · Enter — ввести пароль";
+        wifiMessage = ok ? musicText("Connected", "Подключено") : musicText("Failed · Enter: password", "Ошибка · Enter — ввести пароль");
         failedWifi = ok ? "" : pendingWifi;
         pendingWifi = "";
         attemptFinished = true;
@@ -4722,6 +5061,14 @@ void updateWifiDisplay() {
     if (page == Page::Wifi && (changed || scanComplete || attemptFinished)) {
         showWifi();
     }
+#if MUSIC_ONLY
+    if (favoritesWaitingForWifi && !currentWifi.isEmpty() && page == Page::Music && musicView == MusicView::Library) {
+        favoritesWaitingForWifi = false;
+        beginMusicBrowse(0);
+    } else if (changed && page == Page::Music && musicView == MusicView::CacheSettings) {
+        showMusic();
+    }
+#endif
 }
 
 String newSessionId() {
@@ -5428,6 +5775,10 @@ void setup() {
         brightnessPct = std::max(10, std::min(100, static_cast<int>(preferences.getUChar("bright", 80))));
         volumeLevel = std::min(10, static_cast<int>(preferences.getUChar("volume", 8)));
         musicQuality = std::min<uint8_t>(2, preferences.getUChar("musicQuality", 0));
+#if MUSIC_ONLY
+        musicRussian = preferences.getBool("musicRussian", false);
+        russianMusicSearch = musicRussian;
+#endif
         lastMusicId = preferences.getString("musicLastId");
         musicBassLevel = std::min<uint8_t>(3, preferences.getUChar("musicBass", 0));
         setMusicBass(musicBassLevel);
@@ -5462,7 +5813,7 @@ void setup() {
     setMusicCacheSize(musicCacheUnits);
     beginAudio();
 #if MUSIC_ONLY
-    enterMusicPlayer();
+    openFavoriteTracks();
 #else
     loadSavedReply();
     loadEvents();
@@ -5485,16 +5836,22 @@ void loop() {
     const bool levelShortcut = handleLevelShortcuts();
     const auto& modifiers = M5Cardputer.Keyboard.keysState();
     const bool adjustingLevel = levelOverlay != LevelOverlay::None || modifiers.ctrl || modifiers.opt;
-    if (!capturing && (backButton || (M5Cardputer.Keyboard.isChange() && !levelShortcut))) {
-        handleUiKeys(backButton);
+    const bool escapeDown = M5Cardputer.Keyboard.isKeyPressed('`');
+    bool keyChanged = !capturing && M5Cardputer.Keyboard.isChange();
+#if MUSIC_ONLY
+    static bool escapeWasDown = false;
+    const bool escapePressed = escapeDown && !escapeWasDown;
+    escapeWasDown = escapeDown;
+    keyChanged = keyChanged || escapePressed;
+#else
+    const bool escapePressed = escapeDown;
+#endif
+    if (!capturing && (backButton || (keyChanged && !levelShortcut))) {
+        handleUiKeys(backButton, escapePressed);
     }
     updateMusicSeekKeys();
     const bool editingSpace = page == Page::TextInput || page == Page::NetworkName || page == Page::Password
-        || page == Page::Music || page == Page::WirelessDisk
-#if MUSIC_ONLY
-        || page == Page::MusicHome
-#endif
-        ;
+        || page == Page::Music || page == Page::WirelessDisk;
     const bool voice = page == Page::Voice;
     const bool holdingToRecord = keyDown && !capturing && !editingSpace && !spaceHoldStarted;
     const bool playbackBusy = holdingToRecord && audioBusy();
@@ -5681,6 +6038,6 @@ void loop() {
     keyWasDown = keyDown;
     likeKeyWasDown = M5Cardputer.Keyboard.isKeyPressed('r') || M5Cardputer.Keyboard.isKeyPressed('R');
     dislikeKeyWasDown = M5Cardputer.Keyboard.isKeyPressed('d') || M5Cardputer.Keyboard.isKeyPressed('D');
-    waveKeyWasDown = M5Cardputer.Keyboard.isKeyPressed('w');
+    waveKeyWasDown = M5Cardputer.Keyboard.isKeyPressed(MusicWaveKey);
     delay(1);
 }

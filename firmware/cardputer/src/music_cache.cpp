@@ -10,9 +10,14 @@
 #include <cstdlib>
 #include <utility>
 #include <mutex>
+#include <new>
 #include <fcntl.h>
 #include <unistd.h>
 #include <SD.h>
+#if MUSIC_ONLY
+#include <M5GFX.h>
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -45,6 +50,9 @@ struct Entry {
     uint64_t played;
     uint32_t size;
     bool mp3;
+#if MUSIC_ONLY
+    uint16_t coverBytes;
+#endif
 };
 
 std::mutex indexLock;
@@ -52,7 +60,7 @@ std::vector<Entry> cachedEntries;
 
 class Card {
 public:
-    explicit Card(uint32_t frequency = CacheCardFrequency) : locked(takeCard(UINT32_MAX)),
+    explicit Card(uint32_t frequency = CacheCardFrequency, uint32_t timeoutMs = UINT32_MAX) : locked(takeCard(timeoutMs)),
         ready(locked && mountCard(frequency)) {}
     ~Card() {
         if (locked) {
@@ -71,6 +79,45 @@ String fileName(uint64_t id, bool mp3) {
     snprintf(name, sizeof(name), "%s/%llu.%s", Directory, static_cast<unsigned long long>(id), mp3 ? "mp3c" : "pcm");
     return String(name);
 }
+
+#if MUSIC_ONLY
+constexpr char CoverPending[] = "/hermes-music/cover.part";
+constexpr char CurrentCover[] = "/hermes-music/current.cover";
+uint64_t currentCoverId = 0;
+
+String coverName(uint64_t id) {
+    char name[48];
+    snprintf(name, sizeof(name), "%s/%llu.cover", Directory, static_cast<unsigned long long>(id));
+    return String(name);
+}
+
+uint16_t coverFileSize(const String& path) {
+    struct stat info{};
+    return stat((String(CardMountPath) + path).c_str(), &info) == 0
+        && S_ISREG(info.st_mode) && info.st_size >= 4 && info.st_size <= MaxMusicCoverBytes ? info.st_size : 0;
+}
+
+bool hasTrackFile(uint64_t id) {
+    return SD.exists(fileName(id, true)) || SD.exists(fileName(id, false));
+}
+
+bool pendingTrackMatches(uint64_t id) {
+    File file = SD.open(Pending);
+    uint64_t pendingId = 0;
+    return file && file.seek(offsetof(Header, id))
+        && file.read(reinterpret_cast<uint8_t*>(&pendingId), sizeof(pendingId)) == sizeof(pendingId)
+        && pendingId == id;
+}
+
+void removeCoverIfOrphan(uint64_t id) {
+    if (!hasTrackFile(id)) {
+        const String path = coverName(id);
+        if (SD.exists(path)) {
+            SD.remove(path);
+        }
+    }
+}
+#endif
 
 uint64_t numericId(const char* text) {
     const size_t length = std::strlen(text);
@@ -142,7 +189,13 @@ std::vector<Entry> scan(uint64_t& used, uint64_t& latest) {
             const uint32_t size = file.size();
             used += size;
             latest = std::max(latest, header.played);
+#if MUSIC_ONLY
+            const uint16_t coverBytes = mp3 || !SD.exists(fileName(id, true)) ? coverFileSize(coverName(id)) : 0;
+            used += coverBytes;
+            entries.push_back({id, header.played, size, mp3, coverBytes});
+#else
             entries.push_back({id, header.played, size, mp3});
+#endif
         }
     }
     return entries;
@@ -180,7 +233,24 @@ bool makeRoom(std::vector<Entry>& entries, uint64_t& used, uint64_t incoming, ui
     while (entry != entries.end() && used > limit - incoming) {
         if (entry->id != replacing && SD.remove(fileName(entry->id, entry->mp3))) {
             used -= entry->size;
+#if MUSIC_ONLY
+            const uint64_t id = entry->id;
+            const uint16_t coverBytes = entry->coverBytes;
             entry = entries.erase(entry);
+            if (hasTrackFile(id)) {
+                for (auto& sibling : entries) {
+                    if (sibling.id == id) {
+                        sibling.coverBytes += coverBytes;
+                        break;
+                    }
+                }
+            } else {
+                used -= coverBytes;
+                removeCoverIfOrphan(id);
+            }
+#else
+            entry = entries.erase(entry);
+#endif
         } else {
             ++entry;
         }
@@ -216,6 +286,104 @@ bool hasCachedMusic() {
     return !cachedEntries.empty();
 }
 
+#if MUSIC_ONLY
+bool hasMusicCover(const String& id) {
+    const uint64_t key = numericId(id.c_str());
+    Card card;
+    return key && card && (coverFileSize(coverName(key))
+        || (currentCoverId == key && coverFileSize(CurrentCover)));
+}
+
+bool storeMusicCover(const String& id, const std::vector<uint8_t>& image) {
+    const uint64_t key = numericId(id.c_str());
+    if (!key || image.size() < 4 || image.size() > MaxMusicCoverBytes) {
+        return false;
+    }
+    Card card;
+    if (!card || (!SD.exists(Directory) && !SD.mkdir(Directory))) {
+        return false;
+    }
+    const bool paired = hasTrackFile(key) || pendingTrackMatches(key);
+    const String target = paired ? coverName(key) : String(CurrentCover);
+    if (coverFileSize(target) && (paired || currentCoverId == key)) {
+        return true;
+    }
+    if (SD.exists(CoverPending)) {
+        SD.remove(CoverPending);
+    }
+    File file = SD.open(CoverPending, FILE_WRITE);
+    const size_t written = file ? file.write(image.data(), image.size()) : 0;
+    file.close();
+    if (written != image.size() || (SD.exists(target) && !SD.remove(target))
+        || !SD.rename(CoverPending, target)) {
+        SD.remove(CoverPending);
+        return false;
+    }
+    if (paired) {
+        std::lock_guard<std::mutex> lock(indexLock);
+        auto entry = std::find_if(cachedEntries.begin(), cachedEntries.end(),
+                                  [key](const Entry& track) { return track.id == key && track.mp3; });
+        if (entry == cachedEntries.end()) {
+            entry = std::find_if(cachedEntries.begin(), cachedEntries.end(),
+                                 [key](const Entry& track) { return track.id == key; });
+        }
+        if (entry != cachedEntries.end()) {
+            entry->coverBytes = written;
+            uint64_t used = 0;
+            for (const auto& track : cachedEntries) {
+                used += track.size + track.coverBytes;
+            }
+            usedMB.store(used / 1000000);
+        }
+    } else {
+        currentCoverId = key;
+    }
+    Serial.printf("Music cover saved to microSD, %u bytes\n", unsigned(written));
+    return true;
+}
+
+bool drawMusicCover(const String& id, lgfx::LGFXBase& display, int x, int y, int size) {
+    const uint64_t key = numericId(id.c_str());
+    if (!key) {
+        return false;
+    }
+    std::unique_ptr<uint8_t[]> image;
+    size_t bytes = 0;
+    const uint32_t started = micros();
+    {
+        Card card(CacheCardFrequency, 16);
+        if (!card) {
+            return false;
+        }
+        File file = SD.open(coverName(key));
+        if (!file && currentCoverId == key) {
+            file = SD.open(CurrentCover);
+        }
+        bytes = file.size();
+        if (bytes < 4 || bytes > MaxMusicCoverBytes) {
+            return false;
+        }
+        image.reset(new (std::nothrow) uint8_t[bytes]);
+        if (!image || file.read(image.get(), bytes) != bytes) {
+            return false;
+        }
+    }
+    // Let audio read from the card while the UI decodes and pushes pixels to the display.
+    const uint32_t decoding = micros();
+    const float scale = size / 50.0f;
+    bool drawn = false;
+    if (image[0] == 0xff && image[1] == 0xd8) {
+        drawn = display.drawJpg(image.get(), bytes, x, y, size, size, 0, 0, scale);
+    } else if (bytes >= 8 && !memcmp(image.get(), "\x89PNG\r\n\x1a\n", 8)) {
+        drawn = display.drawPng(image.get(), bytes, x, y, size, size, 0, 0, scale);
+        display.releasePngMemory();
+    }
+    diagLogf("COVER bytes=%u read=%luus draw=%luus ok=%d", unsigned(bytes),
+             static_cast<unsigned long>(decoding - started), static_cast<unsigned long>(micros() - decoding), drawn);
+    return drawn;
+}
+#endif
+
 uint32_t cachedMusicBytes(const String& id) {
     const uint64_t key = numericId(id.c_str());
     if (!key) {
@@ -238,11 +406,29 @@ uint32_t cachedMusicBytes(const String& id) {
 namespace {
 void removePending() {
     if (SD.exists(Pending)) {
+#if MUSIC_ONLY
+        File file = SD.open(Pending);
+        uint64_t id = 0;
+        if (file && file.seek(offsetof(Header, id))) {
+            file.read(reinterpret_cast<uint8_t*>(&id), sizeof(id));
+        }
+        file.close();
+#endif
         SD.remove(Pending);
+#if MUSIC_ONLY
+        if (id) {
+            removeCoverIfOrphan(id);
+        }
+#endif
     }
     if (SD.exists(LegacyPending)) {
         SD.remove(LegacyPending);
     }
+#if MUSIC_ONLY
+    if (SD.exists(CoverPending)) {
+        SD.remove(CoverPending);
+    }
+#endif
 }
 }
 
@@ -271,17 +457,30 @@ bool clearMusicCache() {
         return false;
     }
     ++cacheGeneration;
-    uint64_t used, latest;
-    std::vector<Entry> kept;
-    for (const auto& entry : scan(used, latest)) {
-        if (SD.remove(fileName(entry.id, entry.mp3))) {
-            used -= entry.size;
-        } else {
-            kept.push_back(entry);
-        }
+#if MUSIC_ONLY
+    if (SD.exists(CurrentCover)) {
+        SD.remove(CurrentCover);
     }
-    publish(kept, used);
-    return kept.empty();
+    currentCoverId = 0;
+#endif
+    uint64_t used, latest;
+    bool removedAll = true;
+    for (const auto& entry : scan(used, latest)) {
+        if (!SD.remove(fileName(entry.id, entry.mp3))) {
+            removedAll = false;
+            continue;
+        }
+#if MUSIC_ONLY
+        removeCoverIfOrphan(entry.id);
+#endif
+    }
+    if (removedAll) {
+        publish({}, 0);
+    } else {
+        const auto kept = scan(used, latest);
+        publish(kept, used);
+    }
+    return removedAll;
 }
 
 bool listMusicCache(int offset, MusicList& list, bool useIndex) {
@@ -333,6 +532,9 @@ MusicCacheFile::~MusicCacheFile() {
             }
             if (pending) {
                 SD.remove(Pending);
+#if MUSIC_ONLY
+                removeCoverIfOrphan(downloadId);
+#endif
             }
             releaseMountedCard();
         }
@@ -704,11 +906,26 @@ bool MusicCacheFile::completeDownload(uint64_t limit) {
     for (const auto& entry : entries) {
         if (entry.id == downloadId) {
             oldSize += entry.size;
+#if MUSIC_ONLY
+            oldSize += entry.coverBytes;
+#endif
         } else {
             used += entry.size;
         }
+#if MUSIC_ONLY
+        used += entry.id != downloadId ? entry.coverBytes : 0;
+#endif
     }
-    if (!makeRoom(entries, used, fileBytes, limit, downloadId)) {
+#if MUSIC_ONLY
+    const String cover = coverName(downloadId);
+    if (currentCoverId == downloadId && !SD.exists(cover) && SD.rename(CurrentCover, cover)) {
+        currentCoverId = 0;
+    }
+    const uint16_t coverBytes = coverFileSize(cover);
+#else
+    constexpr uint16_t coverBytes = 0;
+#endif
+    if (!makeRoom(entries, used, fileBytes + coverBytes, limit, downloadId)) {
         publish(entries, used + oldSize);
         return false;
     }
@@ -740,7 +957,11 @@ bool MusicCacheFile::completeDownload(uint64_t limit) {
         used += entry.size;
         return false;
     }), entries.end());
+#if MUSIC_ONLY
+    entries.push_back({downloadId, downloadPlayed, uint32_t(fileBytes), true, coverBytes});
+#else
     entries.push_back({downloadId, downloadPlayed, uint32_t(fileBytes), true});
-    publish(entries, used + fileBytes);
+#endif
+    publish(entries, used + fileBytes + coverBytes);
     return true;
 }

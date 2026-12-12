@@ -39,3 +39,6 @@ int refreshYandexMediaUrl(const String& id, uint8_t quality, String& url);
 int openYandexTrackMedia(WiFiClientSecure& client, HTTPClient& http, String& url,
                          const String& id, uint8_t quality, uint32_t offset = 0, String* finalUrl = nullptr);
 bool mediaRangeStartsAt(HTTPClient& http, uint32_t offset, uint32_t& length);
+#if MUSIC_ONLY
+bool fetchYandexCover(const String& id, String uri, std::vector<uint8_t>& image);
+#endif

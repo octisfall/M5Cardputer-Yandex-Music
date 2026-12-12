@@ -1,4 +1,5 @@
 #include "yandex_music.h"
+#include "music_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -161,6 +162,9 @@ int getJsonWithClient(const String& path, const JsonDocument& filter,
             status = http.POST(form);
         }
         if (status == 200) {
+            if (filter.isNull()) {
+                return 200;
+            }
             // Stream's timeout applies to readBytes() independently of the socket.
             client.Stream::setTimeout(timeout ? timeout : 3500);
             const auto error = deserializeJson(result, http.getStream(), DeserializationOption::Filter(filter));
@@ -371,6 +375,9 @@ void selectTrackFields(JsonObject filter) {
     filter["available"] = true;
     filter["durationMs"] = true;
     filter["artists"][0]["name"] = true;
+#if MUSIC_ONLY
+    filter["coverUri"] = true;
+#endif
 }
 
 TrackDetails describe(JsonObjectConst row, bool includeUnavailable = false) {
@@ -388,6 +395,12 @@ TrackDetails describe(JsonObjectConst row, bool includeUnavailable = false) {
             }
         }
         info.duration = row["durationMs"] | 0U;
+#if MUSIC_ONLY
+        const char* cover = row["coverUri"] | "";
+        if (strlen(cover) <= 192) {
+            info.track.coverUri = cover;
+        }
+#endif
     }
     return info;
 }
@@ -398,7 +411,7 @@ int queryTracks(const String& form, JsonDocument& result) {
     return getJson("/tracks", filter, result, form + "&with-positions=False");
 }
 
-void addTrack(TrackDetails&& info, int index, MusicList& list) {
+void addTrack(TrackDetails&& info, int index, MusicList& list, bool playable = true) {
     if (info.track.id.isEmpty()) {
         return;
     }
@@ -407,9 +420,12 @@ void addTrack(TrackDetails&& info, int index, MusicList& list) {
     item.title = info.track.title;
     item.artist = info.track.artist;
     item.index = index;
+    item.playable = playable;
     list.items.push_back(std::move(item));
-    std::lock_guard<std::mutex> lock(listLock);
-    visibleTracks.push_back(std::move(info));
+    if (playable) {
+        std::lock_guard<std::mutex> lock(listLock);
+        visibleTracks.push_back(std::move(info));
+    }
 }
 
 String xmlValue(const String& xml, const char* key) {
@@ -909,8 +925,9 @@ int browseYandexArtistTracks(const String& artistId, int offset, MusicList& list
     list.pageSize = PageSize;
     list.total = pageData["pager"]["total"] | (list.offset + static_cast<int>(tracks.size()));
     int index = list.offset;
+    // Keep Yandex's popularity order across pages, including unavailable tracks.
     for (JsonObjectConst row : tracks) {
-        addTrack(describe(row), index++, list);
+        addTrack(describe(row, true), index++, list, row["available"] | false);
     }
     Serial.printf("Music artist %s tracks HTTP 200, %u tracks in %u ms, free heap %u\n",
                   artistId.c_str(), unsigned(list.items.size()), millis() - started, ESP.getFreeHeap());
@@ -972,6 +989,82 @@ int resolveYandexTrack(int index, const String& requestedId, uint8_t quality, Li
     return status;
 }
 
+#if MUSIC_ONLY
+bool fetchYandexCover(const String& id, String uri, std::vector<uint8_t>& image) {
+    if (uri.isEmpty() && startSession()) {
+        JsonDocument filter, result;
+        filter["result"][0]["coverUri"] = true;
+        browseDeadline = millis() + 2500;
+        const int status = getJson("/tracks", filter, result, "track-ids=" + encode(id));
+        browseDeadline = 0;
+        if (status == 200) {
+            uri = result["result"][0]["coverUri"] | "";
+        }
+    }
+    if (uri.startsWith("https://")) {
+        uri.remove(0, 8);
+    } else if (uri.startsWith("http://")) {
+        uri.remove(0, 7);
+    } else if (uri.startsWith("//")) {
+        uri.remove(0, 2);
+    }
+    const int path = uri.indexOf('/');
+    const int sizeSeparator = uri.lastIndexOf('/');
+    const String host = path > 0 ? uri.substring(0, path) : String();
+    const bool yandexCdn = host.endsWith(".yandex.net") || host.endsWith(".yandex.ru")
+        || host.endsWith(".yandex.com") || host.endsWith(".yastatic.net");
+    if (uri.length() > 192 || !yandexCdn || sizeSeparator <= path
+        || strspn(uri.c_str(), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/") < size_t(sizeSeparator)) {
+        Serial.printf("Music cover unavailable, URI length %u, host %.64s\n",
+                      unsigned(uri.length()), host.c_str());
+        return false;
+    }
+    uri.remove(sizeSeparator + 1);
+    uri += "50x50";
+
+    WiFiClientSecure client;
+    HTTPClient http;
+    if (!beginRequest(client, http, "https://" + uri, 2000)) {
+        Serial.printf("Music cover request unavailable, host %.64s\n", host.c_str());
+        return false;
+    }
+    http.addHeader("Accept", "image/jpeg, image/png;q=0.8");
+    const int status = http.GET();
+    const int size = http.getSize();
+    if (status != 200 || size < 4 || size > static_cast<int>(MaxMusicCoverBytes)) {
+        Serial.printf("Music cover HTTP %d, bytes %d, host %.64s\n", status, size, host.c_str());
+        logConnectionFailure(client, status);
+        return false;
+    }
+    image.resize(size);
+    const uint32_t started = millis();
+    size_t read = 0;
+    while (read < image.size() && millis() - started < 1500 && !replyAudioCancelled()) {
+        const int available = client.available();
+        if (available > 0) {
+            const int got = client.read(image.data() + read, std::min<size_t>(available, image.size() - read));
+            if (got > 0) {
+                read += got;
+            }
+        } else if (!client.connected()) {
+            break;
+        } else {
+            delay(1);
+        }
+    }
+    const bool isJpeg = image[0] == 0xff && image[1] == 0xd8;
+    const bool isPng = image.size() >= 8 && !memcmp(image.data(), "\x89PNG\r\n\x1a\n", 8);
+    if (read != image.size() || (!isJpeg && !isPng)) {
+        Serial.printf("Music cover unsupported or incomplete, %u/%d bytes, signature %02X%02X\n",
+                      unsigned(read), size, image[0], image[1]);
+        image.clear();
+        return false;
+    }
+    Serial.printf("Music cover ready, %s, %u bytes\n", isJpeg ? "JPEG" : "PNG", unsigned(image.size()));
+    return true;
+}
+#endif
+
 namespace {
 
 int postWave(const String& path, const JsonDocument& body, const JsonDocument& filter, JsonDocument& result) {
@@ -1005,8 +1098,7 @@ void waveFeedback(const char* type, const String& key, uint32_t playedMs = 0) {
     if (!wave.batch.isEmpty()) {
         request["batchId"] = wave.batch;
     }
-    JsonDocument filter;
-    filter["result"] = true;
+    const JsonDocument filter;
     JsonDocument result;
     postWave(encode(wave.id) + "/feedback", request, filter, result);
 }
@@ -1028,7 +1120,7 @@ int nextWaveBatch(bool start) {
     if (start) {
         request["seeds"].to<JsonArray>().add(WaveSeed);
         request["includeTracksInResponse"] = true;
-        request["includeWaveModel"] = true;
+        request["includeWaveModel"] = false;
         request["interactive"] = true;
     }
     JsonDocument filter;

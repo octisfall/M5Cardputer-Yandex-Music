@@ -28,6 +28,11 @@ constexpr uint32_t ReadTimeoutMs = 5000;
 constexpr size_t ChunkSamples = 1536;
 constexpr size_t LiveVoiceChunkSamples = 3072;
 constexpr size_t MusicChunkSamples = 2048;
+#if MUSIC_ONLY
+// The ESP32-S3 Wi-Fi and TCP/IP tasks run on core 0.
+constexpr int MusicAudioCore = 1;
+constexpr int MusicAudioPriority = 3;
+#endif
 constexpr size_t MeterSteps = 3;
 constexpr uint8_t Channel = 0;
 std::atomic<ReplyAudioState> state{ReplyAudioState::Idle};
@@ -1230,7 +1235,7 @@ uint8_t replyAudioLevel() {
 
 void beginAudio() {
     constexpr uint32_t AudioStackBytes = 24576;
-    xTaskCreate([](void*) {
+    const auto run = [](void*) {
         trackTaskStack(AudioStackBytes);
         for (;;) {
             if (cacheMaintenance.exchange(false)) {
@@ -1244,5 +1249,16 @@ void beginAudio() {
             }
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         }
-    }, "hermes-audio", AudioStackBytes, nullptr, 1, &audioTask);
+    };
+#if MUSIC_ONLY
+    auto& speaker = M5Cardputer.Speaker;
+    auto config = speaker.config();
+    config.task_pinned_core = MusicAudioCore;
+    config.task_priority = MusicAudioPriority + 1;
+    speaker.config(config);
+    xTaskCreatePinnedToCore(run, "music-audio", AudioStackBytes, nullptr,
+                            MusicAudioPriority, &audioTask, MusicAudioCore);
+#else
+    xTaskCreate(run, "hermes-audio", AudioStackBytes, nullptr, 1, &audioTask);
+#endif
 }

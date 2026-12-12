@@ -20,6 +20,9 @@ struct LikedTrack {
     int index = 0;
     int count = 0;
     TrackReaction reaction = TrackReaction::Unknown;
+#if MUSIC_ONLY
+    String coverUri;
+#endif
 };
 
 struct MusicListItem {
