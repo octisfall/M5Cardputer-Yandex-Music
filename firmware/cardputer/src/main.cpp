@@ -3020,7 +3020,7 @@ void showMusic() {
 #if MUSIC_ONLY
         display.drawBitmap(13, 23, MusicLogoMask, MusicLogoSize, MusicLogoSize, theme.accent);
         drawText(musicText("Yandex Music", "Яндекс Музыка"), 52, 27, width - 62, 1.65, theme.heading);
-        drawText(musicText("Version 0.1", "Версия 0.1"), 52, 43, width - 62, 1, theme.text);
+        drawText(musicText("Version 0.1.1", "Версия 0.1.1"), 52, 43, width - 62, 1, theme.text);
         drawText("Created by Octisfall", 52, 54, width - 62, 1, theme.text);
 #else
         drawText(musicText("Settings", "Настройки"), 14, 49, width - 28, 1, theme.text);

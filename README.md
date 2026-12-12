@@ -2,7 +2,7 @@
 
 # Yandex Music for M5Cardputer
 
-**English** · [Русский](README.ru.md) · [Download v0.1.0](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.0)
+**English** · [Русский](README.ru.md) · [Download v0.1.1](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.1)
 
 Play your favorites, search for artists or start My Wave from the Cardputer keyboard. Audio streams directly over Wi-Fi. With a FAT32 microSD card, the player saves tracks and covers for offline listening. No companion server is required.
 
@@ -16,7 +16,9 @@ Play your favorites, search for artists or start My Wave from the Cardputer keyb
 
 You need a Cardputer or Cardputer ADV with M5Launcher (tested with 3.0.0) and an active Yandex Music subscription for streaming.
 
-1. Copy [Yandex-Music-0.1.bin](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.0/Yandex-Music-0.1.bin) to a FAT32 microSD card. The release includes SHA256SUMS for verification.
+Version 0.1.1 keeps Cyrillic and Latin characters in a smaller font file. For CJK ideographs U+3400–U+9FFF, use [v0.1.0](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.0).
+
+1. Copy [Yandex-Music-0.1.1.bin](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.1/Yandex-Music-0.1.1.bin) to a FAT32 microSD card. The release includes SHA256SUMS for verification.
 2. Open **SD** in M5Launcher and select the file. Create a separate app slot of at least `0x1A0000` bytes or update the existing Yandex Music slot. Choosing another app's slot will overwrite it.
 3. Launch the player. Press **Esc**, move with `;` and `.`, then press **Enter** on **Wi-Fi**. Select your network and enter the password. **Language** switches between English and Russian.
 

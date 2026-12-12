@@ -1,6 +1,6 @@
 #include "tls_pool.h"
 
-#include "diag_log.h"
+#include <Arduino.h>
 
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
@@ -42,12 +42,6 @@ bool isBufferAlloc(size_t bytes) {
     return bytes >= MinPooled && bytes <= MaxPooled;
 }
 
-void ensureLock() {
-    if (!lock) {
-        lock = xSemaphoreCreateMutex();
-    }
-}
-
 bool anySlot() {
     for (uint8_t *p : slot) {
         if (p) {
@@ -78,7 +72,7 @@ void freeSlotsLocked() {
     Serial.printf("TLSPOOL released heap=%u max=%u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 }
 
-// Reserve all four slots up front (while the heap still has 16 KB blocks), so a later
+// Reserve both slots up front (while the heap still has 16 KB blocks), so a later
 // control TLS session always finds a reserved buffer instead of fighting fragmentation.
 void initSlotsLocked() {
     if (anySlot()) {
@@ -93,20 +87,15 @@ void initSlotsLocked() {
     }
     Serial.printf("TLSPOOL init %u/%u heap=%u max=%u\n", unsigned(got), unsigned(SlotCount),
                   ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-    if (got < SlotCount) {
-        // Partial reservation is still useful; keep what we got.
-    }
 }
 void *poolCalloc(size_t n, size_t size) {
     const size_t bytes = n * size;
     if (isBufferAlloc(bytes)) {
-        ensureLock();
         if (lock && xSemaphoreTake(lock, pdMS_TO_TICKS(100)) == pdTRUE) {
             initSlotsLocked();
             for (size_t i = 0; i < SlotCount; ++i) {
                 if (slot[i] && !slotUsed[i]) {
                     slotUsed[i] = true;
-                    releasePending = false;
                     std::memset(slot[i], 0, bytes);
                     uint8_t *p = slot[i];
                     xSemaphoreGive(lock);
@@ -121,32 +110,36 @@ void *poolCalloc(size_t n, size_t size) {
 
 void poolFree(void *ptr) {
     if (ptr) {
-        ensureLock();
-        if (lock && xSemaphoreTake(lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-            for (size_t i = 0; i < SlotCount; ++i) {
-                if (slot[i] && ptr == slot[i]) {
-                    slotUsed[i] = false;
-                    if (releasePending && allFree()) {
-                        freeSlotsLocked();
-                    }
-                    xSemaphoreGive(lock);
-                    return;
+        // Ownership must be known before falling back to the system allocator.
+        if (xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE) return;
+        for (size_t i = 0; i < SlotCount; ++i) {
+            if (ptr == slot[i]) {
+                slotUsed[i] = false;
+                if (releasePending && allFree()) {
+                    freeSlotsLocked();
                 }
+                xSemaphoreGive(lock);
+                return;
             }
-            xSemaphoreGive(lock);
         }
+        xSemaphoreGive(lock);
     }
     esp_mbedtls_mem_free(ptr);
 }
 }  // namespace
 
 void tlsPoolInstall() {
-    mbedtls_platform_set_calloc_free(poolCalloc, poolFree);
+    lock = xSemaphoreCreateMutex();
+    if (!lock) return;
+    if (mbedtls_platform_set_calloc_free(poolCalloc, poolFree) != 0) {
+        vSemaphoreDelete(lock);
+        lock = nullptr;
+        return;
+    }
     Serial.printf("TLSPOOL hook installed\n");
 }
 
 void tlsPoolRelease() {
-    ensureLock();
     if (lock && xSemaphoreTake(lock, pdMS_TO_TICKS(200)) == pdTRUE) {
         if (anySlot() && allFree()) {
             freeSlotsLocked();
@@ -158,14 +151,19 @@ void tlsPoolRelease() {
 }
 
 bool tlsPoolActive() {
-    return anySlot();
+    if (!lock || xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE) return false;
+    const bool active = anySlot();
+    xSemaphoreGive(lock);
+    return active;
 }
 
 size_t tlsPoolUsedSlots() {
+    if (!lock || xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE) return 0;
     size_t used = 0;
     for (size_t i = 0; i < SlotCount; ++i) {
         used += (slot[i] && slotUsed[i]);
     }
+    xSemaphoreGive(lock);
     return used;
 }
 

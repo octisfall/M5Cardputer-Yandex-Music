@@ -2,7 +2,7 @@
 
 # Яндекс Музыка для M5Cardputer
 
-[English](README.md) · **Русский** · [Скачать v0.1.0](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.0)
+[English](README.md) · **Русский** · [Скачать v0.1.1](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.1)
 
 Слушайте любимые треки, ищите исполнителей и запускайте «Мою волну» с клавиатуры Cardputer. Плеер получает музыку напрямую по Wi-Fi. На карте microSD в формате FAT32 он сохраняет треки и обложки для прослушивания без сети. Отдельный сервер не нужен.
 
@@ -16,7 +16,9 @@
 
 Понадобится Cardputer или Cardputer ADV с M5Launcher (проверено на версии 3.0.0). Для прослушивания онлайн нужна действующая подписка на Яндекс Музыку.
 
-1. Скопируйте [Yandex-Music-0.1.bin](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.0/Yandex-Music-0.1.bin) на microSD в формате FAT32. Контрольная сумма есть в файле SHA256SUMS в релизе.
+В версии 0.1.1 компактный шрифт сохраняет кириллицу и латиницу. Для отображения иероглифов U+3400–U+9FFF используйте [v0.1.0](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/tag/v0.1.0).
+
+1. Скопируйте [Yandex-Music-0.1.1.bin](https://github.com/octisfall/M5Cardputer-Yandex-Music/releases/download/v0.1.1/Yandex-Music-0.1.1.bin) на microSD в формате FAT32. Контрольная сумма есть в файле SHA256SUMS в релизе.
 2. В M5Launcher откройте **SD** и выберите файл. Создайте отдельный раздел размером от `0x1A0000` байт или обновите существующий раздел Яндекс Музыки. Если выбрать раздел другого приложения, оно будет перезаписано.
 3. Запустите плеер и нажмите **Esc**. Клавишами `;` и `.` выберите **Language** и нажмите **Enter**, чтобы включить русский язык. Откройте **Wi-Fi**, выберите сеть и введите пароль.
 

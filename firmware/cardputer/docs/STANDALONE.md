@@ -20,21 +20,25 @@ Send `LAUNCHER` over USB serial (115200, LF) to return to the menu.
 Профиль `music` задаёт `MUSIC_ONLY=1` и проверяет размер прошивки. Прямая загрузка на плату может перезаписать лаунчер.
 Команда `LAUNCHER` по USB (115200, LF) возвращает в меню.
 
-## Verify v0.1.0 · Проверка v0.1.0
+## Verify v0.1.1 · Проверка v0.1.1
 
-The compiler embeds SDK paths in the image. For the original paths on macOS, use the command below with the default PlatformIO directory.
-Компилятор сохраняет пути SDK в прошивке. Чтобы воспроизвести пути релиза на macOS со стандартным каталогом PlatformIO, выполните команды из `firmware/cardputer`.
+Build from `firmware/cardputer` with the release path mappings. The font test checks the actual image.
+Выполните из `firmware/cardputer` для сборки с путями релиза и проверки шрифта в готовом образе.
 
 ```sh
-PLATFORMIO_BUILD_FLAGS="-fmacro-prefix-map=$HOME/.platformio=/private/tmp/cardputer-music-refresh-20261205/pio-core" pio run -e music
+PLATFORMIO_BUILD_FLAGS="-fmacro-prefix-map=$HOME/.platformio=/pio -fmacro-prefix-map=$PWD=/player" pio run -e music
+python3 tests/compact_fonts_test.py
 shasum -a 256 .pio/build/music/firmware.bin
 ```
 
-SHA-256 · 1 685 840 bytes / байт
+SHA-256 · 1 394 848 bytes / байт
 
 ```text
-82cdc3d362c020b1550d7dbf9a71530bce7a2af972fbc4420511d8502bdb21b7
+62c90d1831bc133ba1f857348c67716e12ffa4f07237be8b7c4e8c0b34589006
 ```
+
+The compact font omits U+3400–U+9FFF. Include the [/efont/ license](EFONT-LICENSE.txt) with redistributed images.
+Компактный шрифт исключает диапазон U+3400–U+9FFF. При распространении образа приложите [лицензию /efont/](EFONT-LICENSE.txt).
 
 ## microSD cache
 
